@@ -12,15 +12,29 @@ import (
 )
 
 type AuditReport struct {
-	Timestamp     string              `json:"timestamp"`
-	Host          HostInfo            `json:"host"`
-	EgressProbes  []EgressProbeResult `json:"egress_probes"`
-	EgressIPs     []EgressIPInfo      `json:"egress_ips"`
-	EDNSChecks    EDNSProbeSuite      `json:"edns_checks"`
-	FilterChecks  []FilterCheckResult `json:"filter_checks"`
-	Reachability  []ReachabilityCheck `json:"reachability"`
-	Verdict       AuditVerdict        `json:"verdict"`
-	DurationMs    int64               `json:"duration_ms"`
+	Timestamp        string              `json:"timestamp"`
+	Host             HostInfo            `json:"host"`
+	EgressProbes     []EgressProbeResult `json:"egress_probes"`
+	EgressIPs        []EgressIPInfo      `json:"egress_ips"`
+	EDNSChecks       EDNSProbeSuite      `json:"edns_checks"`
+	ProxyFingerprint ProxyFingerprint    `json:"proxy_fingerprint"`
+	FilterChecks     []FilterCheckResult `json:"filter_checks"`
+	Reachability     []ReachabilityCheck `json:"reachability"`
+	Verdict          AuditVerdict        `json:"verdict"`
+	DurationMs       int64               `json:"duration_ms"`
+}
+
+type ProxyFingerprint struct {
+	CachedUDP88Ms          int64  `json:"cached_udp_8888_ms"`
+	TTL88                  int64  `json:"ttl_8888"`
+	CachedUDP11Ms          int64  `json:"cached_udp_1111_ms"`
+	TTL11                  int64  `json:"ttl_1111"`
+	SharedCacheDetected    bool   `json:"shared_cache_detected"`
+	MinWanEncryptedMs      int64  `json:"min_wan_encrypted_ms"`
+	MultiUpstreamForwarder bool   `json:"multi_upstream_forwarder"`
+	VersionBind            string `json:"version_bind,omitempty"`
+	BlockSignature         string `json:"block_signature,omitempty"`
+	LocationHint           string `json:"location_hint"`
 }
 
 type HostInfo struct {
@@ -94,6 +108,7 @@ type FilterProbeObservation struct {
 	RCode   string    `json:"rcode"`
 	IPs     []string  `json:"ips,omitempty"`
 	CNAMEs  []string  `json:"cnames,omitempty"`
+	MinTTL  int64     `json:"min_ttl"`
 	EDEs    []EDEInfo `json:"edes,omitempty"`
 	Vendors []string  `json:"vendors,omitempty"`
 	Status  string    `json:"status"` // NORMAL, BLOCKED, FORCED, DNSSEC_PASS, ERROR
@@ -125,10 +140,13 @@ type SuspectedProvider struct {
 }
 
 type AuditVerdict struct {
-	InterceptionStatus string              `json:"interception_status"`
-	EDNSRoamingStatus  string              `json:"edns_roaming_status"`
-	SuspectedProviders []SuspectedProvider `json:"suspected_providers"`
-	FilteringSummary   []string            `json:"filtering_summary"`
+	InterceptionStatus  string              `json:"interception_status"`
+	InterceptorLocation string              `json:"interceptor_location"`
+	LikelyFilterEngine  string              `json:"likely_filter_engine"`
+	EDNSRoamingStatus   string              `json:"edns_roaming_status"`
+	UpstreamResolvers   []string            `json:"upstream_resolvers,omitempty"`
+	SuspectedProviders  []SuspectedProvider `json:"suspected_providers"`
+	FilteringSummary    []string            `json:"filtering_summary"`
 }
 
 func RunAudit(timeout time.Duration) *AuditReport {
@@ -141,9 +159,9 @@ func RunAudit(timeout time.Duration) *AuditReport {
 	report.Host = gatherHostInfo(timeout)
 	sysDNS := firstIPv4(report.Host.ConfiguredDNS)
 
-	// Run Stages 2, 3, 4, 5 concurrently
+	// Run Stages 2, 3, 4, 5, plus LAN Proxy Localization concurrently
 	var wg sync.WaitGroup
-	wg.Add(4)
+	wg.Add(5)
 
 	go func() {
 		defer wg.Done()
@@ -164,6 +182,11 @@ func RunAudit(timeout time.Duration) *AuditReport {
 	go func() {
 		defer wg.Done()
 		report.Reachability = runReachabilityChecks(timeout)
+	}()
+
+	go func() {
+		defer wg.Done()
+		report.ProxyFingerprint = runProxyLocalizationProbes(sysDNS, timeout)
 	}()
 
 	wg.Wait()
@@ -626,6 +649,8 @@ func runFilterChecks(sysDNS string, timeout time.Duration) []FilterCheckResult {
 	specs := []checkSpec{
 		{"Mozilla DoH Canary", "use-application-dns.net", "NXDOMAIN disables Firefox auto-DoH", false},
 		{"iCloud Private Relay", "mask.icloud.com", "NXDOMAIN blocks Apple Private Relay", false},
+		{"Ad-Blocker Test (DoubleClick)", "doubleclick.net", "Benign ad-network sinkhole & block-TTL fingerprint", false},
+		{"Ad-Blocker Test (Google Ads)", "pagead2.googlesyndication.com", "Benign ad-network sinkhole & block-TTL fingerprint", false},
 		{"Google SafeSearch", "www.google.com", "Checks for forced SafeSearch VIP/CNAME", false},
 		{"Bing SafeSearch", "www.bing.com", "Checks for forced strict.bing.com", false},
 		{"YouTube Restricted", "www.youtube.com", "Checks for restrict.youtube.com CNAME", false},
@@ -673,7 +698,7 @@ func runFilterChecks(sysDNS string, timeout time.Duration) []FilterCheckResult {
 }
 
 func observeFilterDomain(checkName, domain string, doBit bool, proto, target string, timeout time.Duration) *FilterProbeObservation {
-	obs := &FilterProbeObservation{Status: "NORMAL"}
+	obs := &FilterProbeObservation{Status: "NORMAL", MinTTL: -1}
 	msg, err := BuildQuery(domain, QTypeA, doBit)
 	if err != nil {
 		obs.Status = "ERROR"
@@ -697,6 +722,9 @@ func observeFilterDomain(checkName, domain string, doBit bool, proto, target str
 
 	for _, rr := range resp.Answers {
 		if ip := DecodeIPString(rr); ip != "" {
+			if obs.MinTTL == -1 {
+				obs.MinTTL = int64(rr.TTL)
+			}
 			obs.IPs = append(obs.IPs, ip)
 			for _, v := range MatchVendorByIP(ip) {
 				vendorSet[v] = true
@@ -730,8 +758,8 @@ func observeFilterDomain(checkName, domain string, doBit bool, proto, target str
 		} else if resp.Header.RCode == RCodeNOERROR && len(obs.IPs) > 0 {
 			obs.Status = "DNSSEC_BYPASSED"
 		}
-	case "Mozilla DoH Canary", "iCloud Private Relay":
-		if resp.Header.RCode == RCodeNXDOMAIN || resp.Header.RCode == RCodeREFUSED || hasSinkhole(obs.IPs) {
+	case "Mozilla DoH Canary", "iCloud Private Relay", "Ad-Blocker Test (DoubleClick)", "Ad-Blocker Test (Google Ads)":
+		if resp.Header.RCode == RCodeNXDOMAIN || resp.Header.RCode == RCodeREFUSED || hasSinkhole(obs.IPs) || len(obs.EDEs) > 0 {
 			obs.Status = "BLOCKED"
 		}
 	case "Google SafeSearch":
@@ -850,6 +878,92 @@ func runReachabilityChecks(timeout time.Duration) []ReachabilityCheck {
 	return out
 }
 
+func runProxyLocalizationProbes(sysDNS string, timeout time.Duration) ProxyFingerprint {
+	pf := ProxyFingerprint{
+		CachedUDP88Ms:     -1,
+		TTL88:             -1,
+		CachedUDP11Ms:     -1,
+		TTL11:             -1,
+		MinWanEncryptedMs: -1,
+		LocationHint:      "NONE",
+	}
+
+	queryExample := func(ip string) (int64, int64, string, bool) {
+		msg, err := BuildQuery("example.com", QTypeA, false)
+		if err != nil {
+			return -1, -1, "", false
+		}
+		resp, dur, err := SendUDP(msg, ip, 53, timeout)
+		if err != nil || resp == nil {
+			return -1, -1, "", false
+		}
+		for _, rr := range resp.Answers {
+			if a := DecodeIPString(rr); a != "" {
+				return dur.Milliseconds(), int64(rr.TTL), a, true
+			}
+		}
+		return dur.Milliseconds(), -1, "", true
+	}
+
+	// Warm 8.8.8.8 then measure 2 cached lookups to minimize cold-socket jitter
+	_, _, _, _ = queryExample("8.8.8.8")
+	var ip88 string
+	for i := 0; i < 2; i++ {
+		ms, ttl, ip, ok := queryExample("8.8.8.8")
+		if ok {
+			if pf.CachedUDP88Ms == -1 || ms < pf.CachedUDP88Ms {
+				pf.CachedUDP88Ms = ms
+			}
+			if ttl >= 0 {
+				pf.TTL88 = ttl
+				ip88 = ip
+			}
+		}
+	}
+
+	// Immediately query 1.1.1.1 to test whether both share one local cache
+	ms11, ttl11, ip11, ok11 := queryExample("1.1.1.1")
+	if ok11 {
+		pf.CachedUDP11Ms = ms11
+		pf.TTL11 = ttl11
+	}
+	if ip88 != "" && ip11 != "" && ip88 == ip11 && pf.TTL88 > 0 && pf.TTL11 > 0 {
+		diff := pf.TTL88 - pf.TTL11
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= 2 {
+			pf.SharedCacheDetected = true
+		}
+	}
+
+	// Non-intrusive CHAOS TXT version.bind probe
+	chaosTargets := []string{"8.8.8.8"}
+	if sysDNS != "" {
+		chaosTargets = append([]string{sysDNS}, chaosTargets...)
+	}
+	for _, tgt := range chaosTargets {
+		if msg, err := BuildQueryWithClass("version.bind", QTypeTXT, 3, false); err == nil {
+			if resp, _, err := SendUDP(msg, tgt, 53, 800*time.Millisecond); err == nil && resp != nil {
+				for _, rr := range resp.Answers {
+					if rr.Type == QTypeTXT && len(rr.TXTs) > 0 {
+						ver := strings.TrimSpace(strings.Join(rr.TXTs, " "))
+						if ver != "" {
+							pf.VersionBind = ver
+							break
+						}
+					}
+				}
+			}
+		}
+		if pf.VersionBind != "" {
+			break
+		}
+	}
+
+	return pf
+}
+
 func synthesizeVerdict(report *AuditReport) AuditVerdict {
 	var v AuditVerdict
 	providerEvidence := make(map[string][]string)
@@ -869,6 +983,7 @@ func synthesizeVerdict(report *AuditReport) AuditVerdict {
 
 	// Egress PTR / CIDR matches (only flag System DNS or unexpected non-native egresses)
 	egressMap := make(map[string]EgressIPInfo)
+	upstreamSet := make(map[string]bool)
 	for _, info := range report.EgressIPs {
 		egressMap[info.IP] = info
 	}
@@ -903,6 +1018,46 @@ func synthesizeVerdict(report *AuditReport) AuditVerdict {
 		}
 	}
 
+	// Collect upstream resolvers observed on intercepted UDP/53 probes (including Geo-ECS IPs)
+	recordUpstreamIP := func(ip string) {
+		if ip == "" {
+			return
+		}
+		if info, ok := egressMap[ip]; ok {
+			for _, vend := range info.Vendors {
+				if vend != "Local Sinkhole / Loopback" && vend != "Transparent UDP/53 DNS Proxy" {
+					upstreamSet[vend] = true
+				}
+			}
+		}
+		for _, vend := range MatchVendorByIP(ip) {
+			if vend != "Local Sinkhole / Loopback" && vend != "Transparent UDP/53 DNS Proxy" {
+				upstreamSet[vend] = true
+			}
+		}
+	}
+	for _, p := range report.EgressProbes {
+		if p.Transport == "UDP/53" {
+			recordUpstreamIP(p.EgressIP)
+			for _, t := range p.GoogleAddrTXT {
+				if _, err := netip.ParseAddr(t); err == nil {
+					recordUpstreamIP(t)
+				}
+			}
+		}
+	}
+	for _, g := range report.EDNSChecks.GeoECS {
+		for _, t := range g.MyAddrTXT {
+			if _, err := netip.ParseAddr(t); err == nil {
+				recordUpstreamIP(t)
+			}
+		}
+	}
+	for u := range upstreamSet {
+		v.UpstreamResolvers = append(v.UpstreamResolvers, u)
+	}
+	sort.Strings(v.UpstreamResolvers)
+
 	// Inspect NSID survival (UDP vs DoH)
 	nsidByTarget := make(map[string]NSIDResult)
 	for _, n := range report.EDNSChecks.NSIDs {
@@ -933,9 +1088,13 @@ func synthesizeVerdict(report *AuditReport) AuditVerdict {
 	// Check if 8.8.8.8 returned a non-Google egress IP or matched 1.1.1.1's egress IP
 	hijackedGoogleEgress := false
 	if googleUDPEgress != "" {
+		vendors := MatchVendorByIP(googleUDPEgress)
 		info := egressMap[googleUDPEgress]
+		if len(info.Vendors) > 0 {
+			vendors = info.Vendors
+		}
 		isGoogle := false
-		for _, vend := range info.Vendors {
+		for _, vend := range vendors {
 			if strings.Contains(vend, "Google") {
 				isGoogle = true
 			}
@@ -946,24 +1105,28 @@ func synthesizeVerdict(report *AuditReport) AuditVerdict {
 			if info.PTR != "" {
 				desc += " (" + info.PTR + ")"
 			}
-			for _, vend := range info.Vendors {
-				addEvidence(vend, "UDP/53 to 8.8.8.8 exited via "+desc)
+			for _, vend := range vendors {
+				addEvidence(vend, "UDP/53 to 8.8.8.8 exited upstream via "+desc)
 			}
-			if len(info.Vendors) == 0 {
+			if len(vendors) == 0 {
 				addEvidence("Transparent UDP/53 DNS Proxy", "UDP/53 to 8.8.8.8 exited via unexpected IP "+desc)
 			}
 		}
 	}
 	if cfUDPEgress != "" && googleUDPEgress != "" && cfUDPEgress == googleUDPEgress {
+		vendors := MatchVendorByIP(cfUDPEgress)
 		info := egressMap[cfUDPEgress]
+		if len(info.Vendors) > 0 {
+			vendors = info.Vendors
+		}
 		desc := cfUDPEgress
 		if info.PTR != "" {
 			desc += " (" + info.PTR + ")"
 		}
-		for _, vend := range info.Vendors {
-			addEvidence(vend, "Both 1.1.1.1 and 8.8.8.8 UDP/53 exited via shared proxy "+desc)
+		for _, vend := range vendors {
+			addEvidence(vend, "Both 1.1.1.1 and 8.8.8.8 UDP/53 exited upstream via "+desc)
 		}
-		if len(info.Vendors) == 0 {
+		if len(vendors) == 0 {
 			addEvidence("Transparent UDP/53 DNS Proxy", "Both 1.1.1.1 and 8.8.8.8 UDP/53 exited via shared IP "+desc)
 		}
 	}
@@ -971,19 +1134,48 @@ func synthesizeVerdict(report *AuditReport) AuditVerdict {
 	// System DNS egress vendor tagging
 	for _, p := range report.EgressProbes {
 		if strings.HasPrefix(p.Target, "System DNS") && p.EgressIP != "" {
+			vendors := MatchVendorByIP(p.EgressIP)
 			info := egressMap[p.EgressIP]
+			if len(info.Vendors) > 0 {
+				vendors = info.Vendors
+			}
 			desc := p.EgressIP
 			if info.PTR != "" {
 				desc += " (" + info.PTR + ")"
 			}
-			for _, vend := range info.Vendors {
-				addEvidence(vend, "Configured System DNS exited via "+desc)
+			for _, vend := range vendors {
+				addEvidence(vend, "Configured System DNS exited upstream via "+desc)
 			}
 		}
 	}
 
-	// Inline filter difference (UDP/53 vs DoH)
+	// Inline filter difference & Ad-Blocker sinkhole TTL fingerprinting
 	inlineFilterDetected := false
+	doHCanaryBlocked := false
+	adBlockSignature := ""
+
+	inspectBlockSig := func(obs *FilterProbeObservation) string {
+		if obs == nil || obs.Status != "BLOCKED" {
+			return ""
+		}
+		if hasSinkhole(obs.IPs) {
+			if obs.MinTTL == 10 {
+				return "AdGuard Home (default 0.0.0.0 sinkhole, TTL=10)"
+			}
+			if obs.MinTTL == 2 {
+				return "Pi-hole (default 0.0.0.0 sinkhole, TTL=2)"
+			}
+			if obs.MinTTL >= 0 {
+				return fmt.Sprintf("DNS Ad-Blocker Sinkhole (%s, TTL=%d)", obs.IPs[0], obs.MinTTL)
+			}
+			return fmt.Sprintf("DNS Ad-Blocker Sinkhole (%s)", obs.IPs[0])
+		}
+		if obs.RCode == "NXDOMAIN" {
+			return "DNS Ad-Blocker (NXDOMAIN)"
+		}
+		return ""
+	}
+
 	for _, fc := range report.FilterChecks {
 		if fc.SystemDNS != nil && fc.SystemDNS.Status != "NORMAL" && fc.SystemDNS.Status != "ERROR" && fc.SystemDNS.Status != "DNSSEC_PASS" {
 			for _, vend := range fc.SystemDNS.Vendors {
@@ -993,6 +1185,18 @@ func synthesizeVerdict(report *AuditReport) AuditVerdict {
 		if fc.PublicUDP88 != nil && fc.PublicUDP88.Status != "NORMAL" && fc.PublicUDP88.Status != "ERROR" && fc.PublicUDP88.Status != "DNSSEC_PASS" {
 			for _, vend := range fc.PublicUDP88.Vendors {
 				addEvidence(vend, fmt.Sprintf("%s on UDP/53 8.8.8.8 (%s)", fc.CheckName, fc.PublicUDP88.Status))
+			}
+		}
+		if fc.CheckName == "Mozilla DoH Canary" &&
+			((fc.PublicUDP88 != nil && fc.PublicUDP88.Status == "BLOCKED") || (fc.SystemDNS != nil && fc.SystemDNS.Status == "BLOCKED")) &&
+			(fc.DoHBaseline == nil || fc.DoHBaseline.Status == "NORMAL") {
+			doHCanaryBlocked = true
+		}
+		if strings.HasPrefix(fc.CheckName, "Ad-Blocker Test") && adBlockSignature == "" {
+			if sig := inspectBlockSig(fc.PublicUDP88); sig != "" {
+				adBlockSignature = sig
+			} else if sig := inspectBlockSig(fc.SystemDNS); sig != "" {
+				adBlockSignature = sig
 			}
 		}
 		if fc.CheckName != "DNSSEC Validation" &&
@@ -1007,14 +1211,84 @@ func synthesizeVerdict(report *AuditReport) AuditVerdict {
 		}
 	}
 
+	// Finalize ProxyFingerprint hints
+	minWan := int64(-1)
+	for _, rc := range report.Reachability {
+		if rc.Reachable && (rc.Protocol == "DoH" || rc.Protocol == "DoT") {
+			if minWan == -1 || rc.LatencyMs < minWan {
+				minWan = rc.LatencyMs
+			}
+		}
+	}
+	report.ProxyFingerprint.MinWanEncryptedMs = minWan
+	report.ProxyFingerprint.MultiUpstreamForwarder = len(v.UpstreamResolvers) >= 2
+	report.ProxyFingerprint.BlockSignature = adBlockSignature
+
 	// Interception classification
 	if udpTotal > 0 && udpFailures == udpTotal && dohSuccess > 0 {
 		v.InterceptionStatus = "UDP53_BLOCKED"
+		v.InterceptorLocation = "UDP53_BLOCKED"
+		v.LikelyFilterEngine = "Network Firewall Blocking Outbound UDP/53"
 		v.EDNSRoamingStatus = "UDP53_UNREACHABLE_USE_DOH_OR_DOT"
 		v.FilteringSummary = append(v.FilteringSummary, "Outbound UDP/53 is blocked while DoH is reachable.")
 	} else if cfNSIDStripped || gNSIDStripped || hijackedGoogleEgress || geoECSStripped || inlineFilterDetected || (openDNSMissingOnUDP && dohSuccess > 0) {
 		v.InterceptionStatus = "TRANSPARENT_UDP53_INTERCEPTION"
 		v.EDNSRoamingStatus = "STRIPPED_ON_UDP53_USE_DOH_OR_DOT"
+
+		pf := &report.ProxyFingerprint
+		minCached := pf.CachedUDP88Ms
+		if pf.CachedUDP11Ms >= 0 && (minCached < 0 || pf.CachedUDP11Ms < minCached) {
+			minCached = pf.CachedUDP11Ms
+		}
+		isLocalLAN := (minCached >= 0 && minCached <= 8) ||
+			(pf.SharedCacheDetected && minCached >= 0 && minCached <= 25) ||
+			(minCached >= 0 && pf.MinWanEncryptedMs >= 20 && minCached*2 < pf.MinWanEncryptedMs && pf.SharedCacheDetected) ||
+			strings.Contains(adBlockSignature, "AdGuard Home") ||
+			strings.Contains(adBlockSignature, "Pi-hole")
+		if isLocalLAN {
+			v.InterceptorLocation = "LOCAL_LAN_PROXY"
+			pf.LocationHint = "LOCAL_LAN_PROXY"
+			if strings.Contains(adBlockSignature, "AdGuard Home") {
+				v.LikelyFilterEngine = "Local LAN DNS Ad-Blocker (likely AdGuard Home: 0.0.0.0 sinkhole, TTL=10)"
+				addEvidence("Local LAN DNS Ad-Blocker (likely AdGuard Home)", adBlockSignature)
+			} else if strings.Contains(adBlockSignature, "Pi-hole") {
+				v.LikelyFilterEngine = "Local LAN DNS Ad-Blocker (likely Pi-hole: 0.0.0.0 sinkhole, TTL=2)"
+				addEvidence("Local LAN DNS Ad-Blocker (likely Pi-hole)", adBlockSignature)
+			} else if adBlockSignature != "" {
+				v.LikelyFilterEngine = fmt.Sprintf("Local LAN DNS Ad-Blocker (%s)", adBlockSignature)
+				addEvidence("Local LAN DNS Ad-Blocker", adBlockSignature)
+			} else if doHCanaryBlocked && pf.MultiUpstreamForwarder {
+				v.LikelyFilterEngine = "Local LAN DNS Forwarder / Ad-Blocker (e.g., AdGuard Home / Pi-hole — blocks DoH canary, multi-upstream)"
+				addEvidence("Local LAN DNS Forwarder / Ad-Blocker", "Blocks Mozilla DoH canary & load-balances across multiple upstreams")
+			} else if doHCanaryBlocked {
+				v.LikelyFilterEngine = "Local LAN DNS Forwarder / Filter (blocks Mozilla DoH canary)"
+				addEvidence("Local LAN DNS Forwarder / Filter", "Blocks Mozilla DoH canary on LAN UDP/53")
+			} else {
+				v.LikelyFilterEngine = "Local LAN Transparent DNS Forwarder / Cache"
+				addEvidence("Local LAN Transparent DNS Forwarder", fmt.Sprintf("Cached 8.8.8.8 RTT=%dms vs WAN DoH/DoT=%dms", pf.CachedUDP88Ms, pf.MinWanEncryptedMs))
+			}
+			if pf.CachedUDP88Ms >= 0 {
+				addEvidence(localProviderName(v.LikelyFilterEngine), fmt.Sprintf("Cached UDP/53 8.8.8.8 RTT = %d ms (WAN DoH/DoT = %d ms)", pf.CachedUDP88Ms, pf.MinWanEncryptedMs))
+			}
+			if pf.SharedCacheDetected {
+				addEvidence(localProviderName(v.LikelyFilterEngine), fmt.Sprintf("1.1.1.1 and 8.8.8.8 share cached TTL (%d vs %d)", pf.TTL11, pf.TTL88))
+			}
+			if pf.MultiUpstreamForwarder {
+				addEvidence(localProviderName(v.LikelyFilterEngine), "Multi-upstream forwarding detected: "+strings.Join(v.UpstreamResolvers, ", "))
+			}
+			if pf.VersionBind != "" {
+				addEvidence(localProviderName(v.LikelyFilterEngine), "CHAOS version.bind: "+pf.VersionBind)
+			}
+			v.FilteringSummary = append(v.FilteringSummary, fmt.Sprintf("UDP/53 is transparently intercepted on the local LAN (cached 8.8.8.8 RTT=%dms vs WAN %dms).", pf.CachedUDP88Ms, pf.MinWanEncryptedMs))
+		} else {
+			v.InterceptorLocation = "UPSTREAM_ISP_OR_CLOUD_PROXY"
+			pf.LocationHint = "UPSTREAM_ISP_OR_CLOUD_PROXY"
+			v.LikelyFilterEngine = "ISP / Cloud Transparent DNS Proxy"
+			if len(v.UpstreamResolvers) > 0 {
+				v.LikelyFilterEngine += " (" + strings.Join(v.UpstreamResolvers, " / ") + ")"
+			}
+		}
+
 		if cfNSIDStripped || gNSIDStripped {
 			v.FilteringSummary = append(v.FilteringSummary, "EDNS0 NSID is present over DoH but stripped on UDP/53 (inline proxy).")
 		}
@@ -1023,6 +1297,12 @@ func synthesizeVerdict(report *AuditReport) AuditVerdict {
 		}
 	} else {
 		v.InterceptionStatus = "CLEAN_UDP53"
+		v.InterceptorLocation = "NONE"
+		if adBlockSignature != "" {
+			v.LikelyFilterEngine = "Configured System DNS Filter (" + adBlockSignature + ")"
+		} else {
+			v.LikelyFilterEngine = "None (direct UDP/53)"
+		}
 		v.EDNSRoamingStatus = "SURVIVES_UDP53"
 	}
 
@@ -1043,6 +1323,22 @@ func synthesizeVerdict(report *AuditReport) AuditVerdict {
 		})
 	}
 	return v
+}
+
+func localProviderName(likelyEngine string) string {
+	if strings.Contains(likelyEngine, "AdGuard Home") && !strings.Contains(likelyEngine, "e.g.") {
+		return "Local LAN DNS Ad-Blocker (likely AdGuard Home)"
+	}
+	if strings.Contains(likelyEngine, "Pi-hole") && !strings.Contains(likelyEngine, "e.g.") {
+		return "Local LAN DNS Ad-Blocker (likely Pi-hole)"
+	}
+	if strings.Contains(likelyEngine, "Ad-Blocker") {
+		return "Local LAN DNS Forwarder / Ad-Blocker"
+	}
+	if strings.Contains(likelyEngine, "Filter") {
+		return "Local LAN DNS Forwarder / Filter"
+	}
+	return "Local LAN Transparent DNS Forwarder"
 }
 
 func hasSinkhole(ips []string) bool {

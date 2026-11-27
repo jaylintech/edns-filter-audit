@@ -213,7 +213,8 @@ function New-DnsQueryBytes {
         [string]$QName,
         [int]$QType = 1,
         [bool]$DOBit = $false,
-        [array]$Options = @()
+        [array]$Options = @(),
+        [int]$QClass = 1
     )
     $tx = Get-RandomBytes -Count 2
     $ms = New-Object System.IO.MemoryStream
@@ -228,7 +229,7 @@ function New-DnsQueryBytes {
     $qnBytes = Encode-DnsName -Name $QName
     $ms.Write($qnBytes, 0, $qnBytes.Length)
     Write-UInt16BE -Stream $ms -Value $QType
-    Write-UInt16BE -Stream $ms -Value 1
+    Write-UInt16BE -Stream $ms -Value $QClass
 
     # OPT Pseudo-RR (TYPE=41)
     $optRdata = New-Object System.IO.MemoryStream
@@ -332,6 +333,7 @@ function Parse-DnsResponse {
                 $answers.Add([PSCustomObject]@{
                     Name      = $dn.Name
                     Type      = $rtype
+                    TTL       = [int64]$rttl
                     IP        = $ipStr
                     Target    = $target
                     TxtChunks = $txtChunks
@@ -574,20 +576,26 @@ function Get-ReversePtrName {
     return ([string]::Join(".", $parts) + ".ip6.arpa")
 }
 
-function Test-IPv4InCidr {
+function Test-IPInCidr {
     param([string]$IPString, [string]$Cidr)
     try {
         $ip = [System.Net.IPAddress]::Parse($IPString)
-        if ($ip.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return $false }
         $parts = $Cidr.Split("/")
         $netIP = [System.Net.IPAddress]::Parse($parts[0])
+        if ($ip.AddressFamily -ne $netIP.AddressFamily) { return $false }
         $prefix = [int]$parts[1]
         $ipBytes = $ip.GetAddressBytes()
         $netBytes = $netIP.GetAddressBytes()
-        $ipInt = ([uint64]$ipBytes[0] * 16777216) + ([uint64]$ipBytes[1] * 65536) + ([uint64]$ipBytes[2] * 256) + [uint64]$ipBytes[3]
-        $netInt = ([uint64]$netBytes[0] * 16777216) + ([uint64]$netBytes[1] * 65536) + ([uint64]$netBytes[2] * 256) + [uint64]$netBytes[3]
-        $mask = if ($prefix -eq 0) { [uint64]0 } else { ([uint64]4294967295 -shl (32 - $prefix)) -band [uint64]4294967295 }
-        return (($ipInt -band $mask) -eq ($netInt -band $mask))
+        $fullBytes = [int][Math]::Floor($prefix / 8.0)
+        $remBits = $prefix % 8
+        for ($i = 0; $i -lt $fullBytes; $i++) {
+            if ($ipBytes[$i] -ne $netBytes[$i]) { return $false }
+        }
+        if ($remBits -gt 0 -and $fullBytes -lt $ipBytes.Length) {
+            $mask = (0xFF -shl (8 - $remBits)) -band 0xFF
+            if (($ipBytes[$fullBytes] -band $mask) -ne ($netBytes[$fullBytes] -band $mask)) { return $false }
+        }
+        return $true
     } catch {
         return $false
     }
@@ -615,7 +623,24 @@ $script:VendorCidrs = @(
     @{ Cidr = "45.90.28.0/22"; Vendor = "NextDNS" },
     @{ Cidr = "185.228.168.0/23"; Vendor = "CleanBrowsing" },
     @{ Cidr = "76.76.2.0/24"; Vendor = "Control D" },
-    @{ Cidr = "94.140.14.0/23"; Vendor = "AdGuard DNS" }
+    @{ Cidr = "94.140.14.0/23"; Vendor = "AdGuard DNS" },
+    @{ Cidr = "2400:cb00::/32"; Vendor = "Cloudflare / Cloudflare Gateway" },
+    @{ Cidr = "2606:4700::/32"; Vendor = "Cloudflare / Cloudflare Gateway" },
+    @{ Cidr = "2803:f800::/32"; Vendor = "Cloudflare / Cloudflare Gateway" },
+    @{ Cidr = "2a06:98c0::/29"; Vendor = "Cloudflare / Cloudflare Gateway" },
+    @{ Cidr = "2607:f8b0::/32"; Vendor = "Google Public DNS" },
+    @{ Cidr = "2001:4860::/32"; Vendor = "Google Public DNS" },
+    @{ Cidr = "2a00:1450::/32"; Vendor = "Google Public DNS" },
+    @{ Cidr = "2404:6800::/32"; Vendor = "Google Public DNS" },
+    @{ Cidr = "2620:fe::/48"; Vendor = "Quad9" },
+    @{ Cidr = "2001:5e8::/32"; Vendor = "Quad9" },
+    @{ Cidr = "2620:119::/32"; Vendor = "Cisco Umbrella / OpenDNS" },
+    @{ Cidr = "2620:0:ccc::/48"; Vendor = "Cisco Umbrella / OpenDNS" },
+    @{ Cidr = "2620:0:ccd::/48"; Vendor = "Cisco Umbrella / OpenDNS" },
+    @{ Cidr = "2001:558::/32"; Vendor = "Comcast Xfinity / Business DNS" },
+    @{ Cidr = "2a07:a8c0::/32"; Vendor = "NextDNS" },
+    @{ Cidr = "2a10:50c0::/32"; Vendor = "AdGuard DNS" },
+    @{ Cidr = "2606:1a40::/32"; Vendor = "Control D" }
 )
 
 $script:VendorHostPatterns = @(
@@ -647,7 +672,7 @@ function Match-VendorsByIP {
         return ,($found.ToArray())
     }
     foreach ($rule in $script:VendorCidrs) {
-        if (Test-IPv4InCidr -IPString $IPString -Cidr $rule.Cidr) {
+        if (Test-IPInCidr -IPString $IPString -Cidr $rule.Cidr) {
             if (-not $found.Contains($rule.Vendor)) { $found.Add($rule.Vendor) }
         }
     }
@@ -925,10 +950,14 @@ function Observe-PolicyDomain {
     param([string]$CheckName, [string]$Domain, [bool]$DOBit, [string]$Transport, [string]$Addr)
     $res = Invoke-QueryTarget -QName $Domain -QType 1 -Transport $Transport -Addr $Addr -DOBit $DOBit
     if ($res.Error -or $null -eq $res.Response) {
-        return [PSCustomObject]@{ RCode = ""; IPs = @(); CNAMEs = @(); EDEs = @(); Vendors = @(); Status = "ERROR"; Error = $res.Error }
+        return [PSCustomObject]@{ RCode = ""; IPs = @(); CNAMEs = @(); MinTTL = -1; EDEs = @(); Vendors = @(); Status = "ERROR"; Error = $res.Error }
     }
     $resp = $res.Response
     $ips = @($resp.Answers | Where-Object { $_.IP } | ForEach-Object { $_.IP })
+    $minTtl = -1
+    foreach ($ans in @($resp.Answers)) {
+        if ($ans.IP) { $minTtl = [int64]$ans.TTL; break }
+    }
     $cnames = @($resp.Answers | Where-Object { $_.Type -eq 5 -and $_.Target } | ForEach-Object { $_.Target })
     $vendSet = New-Object System.Collections.Generic.HashSet[string]
     foreach ($ip in $ips) { foreach ($v in (Match-VendorsByIP -IPString $ip)) { $null = $vendSet.Add($v) } }
@@ -944,8 +973,8 @@ function Observe-PolicyDomain {
             if ($resp.RCode -eq 2) { $status = "DNSSEC_PASS" }
             elseif ($resp.RCode -eq 0 -and @($ips).Count -gt 0) { $status = "DNSSEC_BYPASSED" }
         }
-        { $_ -in @("Mozilla DoH Canary", "iCloud Private Relay") } {
-            if ($resp.RCode -in @(3, 5) -or $sinkhole) { $status = "BLOCKED" }
+        { $_ -in @("Mozilla DoH Canary", "iCloud Private Relay", "Ad-Blocker Test (DoubleClick)", "Ad-Blocker Test (Google Ads)") } {
+            if ($resp.RCode -in @(3, 5) -or $sinkhole -or @($resp.EdeList).Count -gt 0) { $status = "BLOCKED" }
         }
         "Google SafeSearch" {
             if (($ips -contains "216.239.38.120") -or @($cnames | Where-Object { $_ -like "*forcesafesearch*" }).Count -gt 0) { $status = "FORCED" }
@@ -970,6 +999,7 @@ function Observe-PolicyDomain {
         RCode   = $resp.RCodeName
         IPs     = $ips
         CNAMEs  = $cnames
+        MinTTL  = $minTtl
         EDEs    = $resp.EdeList
         Vendors = @($vendSet | Sort-Object)
         Status  = $status
@@ -980,6 +1010,8 @@ function Observe-PolicyDomain {
 $policySpecs = New-Object System.Collections.Generic.List[object]
 $policySpecs.Add(@{ Name = "Mozilla DoH Canary"; Domain = "use-application-dns.net"; DOBit = $false })
 $policySpecs.Add(@{ Name = "iCloud Private Relay"; Domain = "mask.icloud.com"; DOBit = $false })
+$policySpecs.Add(@{ Name = "Ad-Blocker Test (DoubleClick)"; Domain = "doubleclick.net"; DOBit = $false })
+$policySpecs.Add(@{ Name = "Ad-Blocker Test (Google Ads)"; Domain = "pagead2.googlesyndication.com"; DOBit = $false })
 $policySpecs.Add(@{ Name = "Google SafeSearch"; Domain = "www.google.com"; DOBit = $false })
 $policySpecs.Add(@{ Name = "Bing SafeSearch"; Domain = "www.bing.com"; DOBit = $false })
 $policySpecs.Add(@{ Name = "YouTube Restricted"; Domain = "www.youtube.com"; DOBit = $false })
@@ -1061,6 +1093,64 @@ foreach ($rs in $reachSpecs) {
 }
 
 # ==============================================================================
+# Proxy Localization & CHAOS version.bind Probes
+# ==============================================================================
+function Test-CachedExample {
+    param([string]$ServerIP)
+    $q = New-DnsQueryBytes -QName "example.com" -QType 1
+    $res = Send-DnsUdp -QueryBytes $q -Server $ServerIP -Timeout $TimeoutMs
+    if ($res.Error -or $null -eq $res.Response) {
+        return [PSCustomObject]@{ OK = $false; Ms = -1; TTL = -1; IP = "" }
+    }
+    foreach ($ans in @($res.Response.Answers)) {
+        if ($ans.IP) {
+            return [PSCustomObject]@{ OK = $true; Ms = [int]$res.LatencyMs; TTL = [int64]$ans.TTL; IP = $ans.IP }
+        }
+    }
+    return [PSCustomObject]@{ OK = $true; Ms = [int]$res.LatencyMs; TTL = -1; IP = "" }
+}
+
+$null = Test-CachedExample -ServerIP "8.8.8.8"
+$cached88Ms = -1; $ttl88 = -1; $ip88 = ""
+for ($ci = 0; $ci -lt 2; $ci++) {
+    $c88 = Test-CachedExample -ServerIP "8.8.8.8"
+    if ($c88.OK) {
+        if ($cached88Ms -eq -1 -or $c88.Ms -lt $cached88Ms) { $cached88Ms = $c88.Ms }
+        if ($c88.TTL -ge 0) { $ttl88 = $c88.TTL; $ip88 = $c88.IP }
+    }
+}
+$c11 = Test-CachedExample -ServerIP "1.1.1.1"
+$cached11Ms = if ($c11.OK) { $c11.Ms } else { -1 }
+$ttl11 = if ($c11.OK) { $c11.TTL } else { -1 }
+$ip11 = if ($c11.OK) { $c11.IP } else { "" }
+$sharedCache = ($ip88 -and $ip11 -and ($ip88 -eq $ip11) -and ($ttl88 -gt 0) -and ($ttl11 -gt 0) -and ([Math]::Abs($ttl88 - $ttl11) -le 2))
+
+$versionBind = ""
+$chaosTargets = New-Object System.Collections.Generic.List[string]
+if ($sysDnsV4) { $chaosTargets.Add($sysDnsV4) }
+$chaosTargets.Add("8.8.8.8")
+foreach ($ct in $chaosTargets) {
+    $cq = New-DnsQueryBytes -QName "version.bind" -QType 16 -QClass 3
+    $cres = Send-DnsUdp -QueryBytes $cq -Server $ct -Timeout 800
+    if ($null -ne $cres.Response) {
+        foreach ($ans in @($cres.Response.Answers)) {
+            if ($ans.Type -eq 16 -and @($ans.TxtChunks).Count -gt 0) {
+                $ver = ([string]::Join(" ", @($ans.TxtChunks))).Trim()
+                if ($ver) { $versionBind = $ver; break }
+            }
+        }
+    }
+    if ($versionBind) { break }
+}
+
+$minWanMs = -1
+foreach ($rc in $reachResults) {
+    if ($rc.Reachable -and $rc.Protocol -in @("DoH", "DoT")) {
+        if ($minWanMs -eq -1 -or $rc.LatencyMs -lt $minWanMs) { $minWanMs = $rc.LatencyMs }
+    }
+}
+
+# ==============================================================================
 # Synthesize Verdict
 # ==============================================================================
 $providerEv = @{}
@@ -1077,6 +1167,20 @@ $addEv = {
 $egressAttrMap = @{}
 foreach ($ea in $egressAttribution) { $egressAttrMap[$ea.IP] = $ea }
 
+$upstreamSet = New-Object System.Collections.Generic.HashSet[string]
+$recordUpstreamIP = {
+    param([string]$IPStr)
+    if (-not $IPStr) { return }
+    if ($egressAttrMap.ContainsKey($IPStr)) {
+        foreach ($v in @($egressAttrMap[$IPStr].Vendors)) {
+            if ($v -notin @("Local Sinkhole / Loopback", "Transparent UDP/53 DNS Proxy")) { $null = $upstreamSet.Add($v) }
+        }
+    }
+    foreach ($v in (Match-VendorsByIP -IPString $IPStr)) {
+        if ($v -notin @("Local Sinkhole / Loopback", "Transparent UDP/53 DNS Proxy")) { $null = $upstreamSet.Add($v) }
+    }
+}
+
 $udpTotal = 0; $udpFail = 0; $dohOk = 0
 $cfUdpEgress = ""; $gUdpEgress = ""; $openDnsMissing = $false
 
@@ -1085,16 +1189,26 @@ foreach ($ep in $egressResults) {
         $udpTotal++
         if ($ep.Error) { $udpFail++ }
     }
+    if ($ep.Transport -eq "UDP/53" -and $ep.EgressIP) { & $recordUpstreamIP $ep.EgressIP }
     if ($ep.Transport -eq "DoH" -and -not $ep.Error) { $dohOk++ }
     if ($ep.Target -eq "Cloudflare 1.1.1.1") { $cfUdpEgress = $ep.EgressIP }
     if ($ep.Target -eq "Google 8.8.8.8") { $gUdpEgress = $ep.EgressIP }
     if ($ep.Target -eq "OpenDNS 208.67.222.222" -and -not $ep.PublicIP) { $openDnsMissing = $true }
-    if ($ep.Target.StartsWith("System DNS") -and $ep.EgressIP -and $egressAttrMap.ContainsKey($ep.EgressIP)) {
-        $ea = $egressAttrMap[$ep.EgressIP]
-        $desc = if ($ea.PTR) { "$($ep.EgressIP) ($($ea.PTR))" } else { $ep.EgressIP }
-        foreach ($v in $ea.Vendors) { & $addEv $v "Configured System DNS exited via $desc" }
+    if ($ep.Target.StartsWith("System DNS") -and $ep.EgressIP) {
+        $vends = if ($egressAttrMap.ContainsKey($ep.EgressIP) -and @($egressAttrMap[$ep.EgressIP].Vendors).Count -gt 0) { @($egressAttrMap[$ep.EgressIP].Vendors) } else { Match-VendorsByIP -IPString $ep.EgressIP }
+        $ptr = if ($egressAttrMap.ContainsKey($ep.EgressIP)) { $egressAttrMap[$ep.EgressIP].PTR } else { "" }
+        $desc = if ($ptr) { "$($ep.EgressIP) ($ptr)" } else { $ep.EgressIP }
+        foreach ($v in $vends) { & $addEv $v "Configured System DNS exited upstream via $desc" }
     }
 }
+foreach ($g in $geoEcsResults) {
+    foreach ($t in @($g.MyAddrTXT)) {
+        $tmp = $null
+        if ([System.Net.IPAddress]::TryParse($t, [ref]$tmp)) { & $recordUpstreamIP $t }
+    }
+}
+$upstreamResolvers = @($upstreamSet | Sort-Object)
+$multiUpstream = ($upstreamResolvers.Count -ge 2)
 
 $nsidMap = @{}
 foreach ($n in $nsidResults) { $nsidMap[$n.Target] = $n }
@@ -1112,30 +1226,50 @@ if ($geoEcsResults.Count -eq 2) {
 }
 
 $hijackedGoogle = $false
-if ($gUdpEgress -and $egressAttrMap.ContainsKey($gUdpEgress)) {
-    $ea = $egressAttrMap[$gUdpEgress]
-    $isGoogle = @($ea.Vendors | Where-Object { $_ -like "*Google*" }).Count -gt 0
+if ($gUdpEgress) {
+    $vends = if ($egressAttrMap.ContainsKey($gUdpEgress) -and @($egressAttrMap[$gUdpEgress].Vendors).Count -gt 0) { @($egressAttrMap[$gUdpEgress].Vendors) } else { Match-VendorsByIP -IPString $gUdpEgress }
+    $ptr = if ($egressAttrMap.ContainsKey($gUdpEgress)) { $egressAttrMap[$gUdpEgress].PTR } else { "" }
+    $isGoogle = @($vends | Where-Object { $_ -like "*Google*" }).Count -gt 0
     if (-not $isGoogle) {
         $hijackedGoogle = $true
-        $desc = if ($ea.PTR) { "$gUdpEgress ($($ea.PTR))" } else { $gUdpEgress }
-        if (@($ea.Vendors).Count -gt 0) {
-            foreach ($v in @($ea.Vendors)) { & $addEv $v "UDP/53 to 8.8.8.8 exited via $desc" }
+        $desc = if ($ptr) { "$gUdpEgress ($ptr)" } else { $gUdpEgress }
+        if (@($vends).Count -gt 0) {
+            foreach ($v in $vends) { & $addEv $v "UDP/53 to 8.8.8.8 exited upstream via $desc" }
         } else {
             & $addEv "Transparent UDP/53 DNS Proxy" "UDP/53 to 8.8.8.8 exited via unexpected IP $desc"
         }
     }
 }
-if ($cfUdpEgress -and $gUdpEgress -and ($cfUdpEgress -eq $gUdpEgress) -and $egressAttrMap.ContainsKey($cfUdpEgress)) {
-    $ea = $egressAttrMap[$cfUdpEgress]
-    $desc = if ($ea.PTR) { "$cfUdpEgress ($($ea.PTR))" } else { $cfUdpEgress }
-    if (@($ea.Vendors).Count -gt 0) {
-        foreach ($v in @($ea.Vendors)) { & $addEv $v "Both 1.1.1.1 and 8.8.8.8 UDP/53 exited via shared proxy $desc" }
+if ($cfUdpEgress -and $gUdpEgress -and ($cfUdpEgress -eq $gUdpEgress)) {
+    $vends = if ($egressAttrMap.ContainsKey($cfUdpEgress) -and @($egressAttrMap[$cfUdpEgress].Vendors).Count -gt 0) { @($egressAttrMap[$cfUdpEgress].Vendors) } else { Match-VendorsByIP -IPString $cfUdpEgress }
+    $ptr = if ($egressAttrMap.ContainsKey($cfUdpEgress)) { $egressAttrMap[$cfUdpEgress].PTR } else { "" }
+    $desc = if ($ptr) { "$cfUdpEgress ($ptr)" } else { $cfUdpEgress }
+    if (@($vends).Count -gt 0) {
+        foreach ($v in $vends) { & $addEv $v "Both 1.1.1.1 and 8.8.8.8 UDP/53 exited upstream via $desc" }
     } else {
         & $addEv "Transparent UDP/53 DNS Proxy" "Both 1.1.1.1 and 8.8.8.8 UDP/53 exited via shared IP $desc"
     }
 }
 
+function Get-BlockSignature {
+    param($Obs)
+    if ($null -eq $Obs -or $Obs.Status -ne "BLOCKED") { return "" }
+    $ips = @($Obs.IPs)
+    $sink = $false
+    foreach ($ip in $ips) { if ($ip -in @("0.0.0.0", "127.0.0.1", "::", "::1")) { $sink = $true } }
+    if ($sink) {
+        if ($Obs.MinTTL -eq 10) { return "AdGuard Home (default 0.0.0.0 sinkhole, TTL=10)" }
+        if ($Obs.MinTTL -eq 2) { return "Pi-hole (default 0.0.0.0 sinkhole, TTL=2)" }
+        if ($Obs.MinTTL -ge 0) { return "DNS Ad-Blocker Sinkhole ($($ips[0]), TTL=$($Obs.MinTTL))" }
+        return "DNS Ad-Blocker Sinkhole ($($ips[0]))"
+    }
+    if ($Obs.RCode -eq "NXDOMAIN") { return "DNS Ad-Blocker (NXDOMAIN)" }
+    return ""
+}
+
 $inlineFilter = $false
+$doHCanaryBlocked = $false
+$adBlockSig = ""
 $summaryLines = New-Object System.Collections.Generic.List[string]
 foreach ($pc in $policyResults) {
     if ($null -ne $pc.SystemDNS -and $pc.SystemDNS.Status -notin @("NORMAL", "ERROR", "DNSSEC_PASS")) {
@@ -1143,6 +1277,17 @@ foreach ($pc in $policyResults) {
     }
     if ($null -ne $pc.PublicUDP88 -and $pc.PublicUDP88.Status -notin @("NORMAL", "ERROR", "DNSSEC_PASS")) {
         foreach ($v in $pc.PublicUDP88.Vendors) { & $addEv $v "$($pc.CheckName) on UDP/53 8.8.8.8 ($($pc.PublicUDP88.Status))" }
+    }
+    if ($pc.CheckName -eq "Mozilla DoH Canary" -and (($pc.PublicUDP88.Status -eq "BLOCKED") -or ($null -ne $pc.SystemDNS -and $pc.SystemDNS.Status -eq "BLOCKED")) -and $pc.DoHBaseline.Status -eq "NORMAL") {
+        $doHCanaryBlocked = $true
+    }
+    if ($pc.CheckName.StartsWith("Ad-Blocker Test") -and -not $adBlockSig) {
+        $s1 = Get-BlockSignature $pc.PublicUDP88
+        if ($s1) { $adBlockSig = $s1 }
+        else {
+            $s2 = Get-BlockSignature $pc.SystemDNS
+            if ($s2) { $adBlockSig = $s2 }
+        }
     }
     if ($pc.CheckName -ne "DNSSEC Validation") {
         if ($pc.PublicUDP88.Status -notin @("NORMAL", "ERROR") -and $pc.DoHBaseline.Status -eq "NORMAL") {
@@ -1154,13 +1299,59 @@ foreach ($pc in $policyResults) {
     }
 }
 
+$locationHint = "NONE"
+$likelyEngine = ""
+
 if ($udpTotal -gt 0 -and $udpFail -eq $udpTotal -and $dohOk -gt 0) {
     $interceptionStatus = "UDP53_BLOCKED"
+    $locationHint = "UDP53_BLOCKED"
+    $likelyEngine = "Network Firewall Blocking Outbound UDP/53"
     $ednsStatus = "UDP53_UNREACHABLE_USE_DOH_OR_DOT"
     $summaryLines.Add("Outbound UDP/53 is blocked while DoH is reachable.")
 } elseif ($cfNsidStripped -or $gNsidStripped -or $hijackedGoogle -or $geoEcsStripped -or $inlineFilter -or ($openDnsMissing -and $dohOk -gt 0)) {
     $interceptionStatus = "TRANSPARENT_UDP53_INTERCEPTION"
     $ednsStatus = "STRIPPED_ON_UDP53_USE_DOH_OR_DOT"
+    $minCached = $cached88Ms
+    if ($cached11Ms -ge 0 -and ($minCached -lt 0 -or $cached11Ms -lt $minCached)) { $minCached = $cached11Ms }
+    $isLocalLan = ($minCached -ge 0 -and $minCached -le 8) -or
+        ($sharedCache -and $minCached -ge 0 -and $minCached -le 25) -or
+        ($minCached -ge 0 -and $minWanMs -ge 20 -and ($minCached * 2) -lt $minWanMs -and $sharedCache) -or
+        ($adBlockSig -like "*AdGuard Home*") -or
+        ($adBlockSig -like "*Pi-hole*")
+    if ($isLocalLan) {
+        $locationHint = "LOCAL_LAN_PROXY"
+        if ($adBlockSig -like "*AdGuard Home*") {
+            $likelyEngine = "Local LAN DNS Ad-Blocker (likely AdGuard Home: 0.0.0.0 sinkhole, TTL=10)"
+            $localKey = "Local LAN DNS Ad-Blocker (likely AdGuard Home)"
+        } elseif ($adBlockSig -like "*Pi-hole*") {
+            $likelyEngine = "Local LAN DNS Ad-Blocker (likely Pi-hole: 0.0.0.0 sinkhole, TTL=2)"
+            $localKey = "Local LAN DNS Ad-Blocker (likely Pi-hole)"
+        } elseif ($adBlockSig) {
+            $likelyEngine = "Local LAN DNS Ad-Blocker ($adBlockSig)"
+            $localKey = "Local LAN DNS Ad-Blocker"
+        } elseif ($doHCanaryBlocked -and $multiUpstream) {
+            $likelyEngine = "Local LAN DNS Forwarder / Ad-Blocker (e.g., AdGuard Home / Pi-hole - blocks DoH canary, multi-upstream)"
+            $localKey = "Local LAN DNS Forwarder / Ad-Blocker"
+        } elseif ($doHCanaryBlocked) {
+            $likelyEngine = "Local LAN DNS Forwarder / Filter (blocks Mozilla DoH canary)"
+            $localKey = "Local LAN DNS Forwarder / Filter"
+        } else {
+            $likelyEngine = "Local LAN Transparent DNS Forwarder / Cache"
+            $localKey = "Local LAN Transparent DNS Forwarder"
+        }
+        if ($adBlockSig) { & $addEv $localKey $adBlockSig }
+        if ($cached88Ms -ge 0) { & $addEv $localKey "Cached UDP/53 8.8.8.8 RTT = $cached88Ms ms (WAN DoH/DoT = $minWanMs ms)" }
+        if ($sharedCache) { & $addEv $localKey "1.1.1.1 and 8.8.8.8 share cached TTL ($ttl11 vs $ttl88)" }
+        if ($multiUpstream) { & $addEv $localKey ("Multi-upstream forwarding detected: " + [string]::Join(", ", $upstreamResolvers)) }
+        if ($versionBind) { & $addEv $localKey "CHAOS version.bind: $versionBind" }
+        $summaryLines.Add("UDP/53 is transparently intercepted on the local LAN (cached 8.8.8.8 RTT=${cached88Ms}ms vs WAN ${minWanMs}ms).")
+    } else {
+        $locationHint = "UPSTREAM_ISP_OR_CLOUD_PROXY"
+        $likelyEngine = "ISP / Cloud Transparent DNS Proxy"
+        if ($upstreamResolvers.Count -gt 0) {
+            $likelyEngine += " (" + [string]::Join(" / ", $upstreamResolvers) + ")"
+        }
+    }
     if ($cfNsidStripped -or $gNsidStripped) {
         $summaryLines.Add("EDNS0 NSID is present over DoH but stripped on UDP/53 (inline proxy).")
     }
@@ -1169,6 +1360,8 @@ if ($udpTotal -gt 0 -and $udpFail -eq $udpTotal -and $dohOk -gt 0) {
     }
 } else {
     $interceptionStatus = "CLEAN_UDP53"
+    $locationHint = "NONE"
+    $likelyEngine = if ($adBlockSig) { "Configured System DNS Filter ($adBlockSig)" } else { "None (direct UDP/53)" }
     $ednsStatus = "SURVIVES_UDP53"
 }
 
@@ -1182,6 +1375,19 @@ foreach ($k in ($providerEv.Keys | Sort-Object)) {
         Vendor   = $k
         Evidence = $providerEv[$k].ToArray()
     })
+}
+
+$proxyFingerprint = [PSCustomObject]@{
+    CachedUDP88Ms          = $cached88Ms
+    TTL88                  = $ttl88
+    CachedUDP11Ms          = $cached11Ms
+    TTL11                  = $ttl11
+    SharedCacheDetected    = $sharedCache
+    MinWanEncryptedMs      = $minWanMs
+    MultiUpstreamForwarder = $multiUpstream
+    VersionBind            = $versionBind
+    BlockSignature         = $adBlockSig
+    LocationHint           = $locationHint
 }
 
 $auditWatch.Stop()
@@ -1198,13 +1404,17 @@ $report = [PSCustomObject]@{
         GeoECS  = $geoEcsResults.ToArray()
         EDEs    = $edeResults.ToArray()
     }
+    ProxyFingerprint   = $proxyFingerprint
     PolicyChecks       = $policyResults.ToArray()
     Reachability       = $reachResults.ToArray()
     Verdict            = [PSCustomObject]@{
-        InterceptionStatus = $interceptionStatus
-        EdnsRoamingStatus  = $ednsStatus
-        SuspectedProviders = $suspectedProviders.ToArray()
-        FilteringSummary   = $summaryLines.ToArray()
+        InterceptionStatus  = $interceptionStatus
+        InterceptorLocation = $locationHint
+        LikelyFilterEngine  = $likelyEngine
+        EdnsRoamingStatus   = $ednsStatus
+        UpstreamResolvers   = $upstreamResolvers
+        SuspectedProviders  = $suspectedProviders.ToArray()
+        FilteringSummary    = $summaryLines.ToArray()
     }
 }
 
@@ -1238,9 +1448,25 @@ function Format-Obs {
 
 Print-Header "VERDICT SUMMARY (EDR-QUIET MODE)"
 Write-Host "  Interception Status : $($report.Verdict.InterceptionStatus)"
+Write-Host "  Interceptor Location: $($report.Verdict.InterceptorLocation)"
+Write-Host "  Likely Filter Engine: $($report.Verdict.LikelyFilterEngine)"
 Write-Host "  EDNS Roaming Status : $($report.Verdict.EdnsRoamingStatus)"
+if (@($report.Verdict.UpstreamResolvers).Count -gt 0) {
+    Write-Host "  Upstream Resolvers  : $([string]::Join(', ', @($report.Verdict.UpstreamResolvers)))"
+}
 Write-Host "  Category Tests      : $(if ($IncludeCategoryTests) { 'Included' } else { 'Skipped (safe default)' })"
 Write-Host "  Audit Duration      : $($report.DurationMs) ms"
+
+Write-Host ""
+Write-Host "  Proxy Localization Metrics:"
+Write-Host "    - Cached UDP/53 8.8.8.8 RTT : $($report.ProxyFingerprint.CachedUDP88Ms) ms (TTL=$($report.ProxyFingerprint.TTL88)) | 1.1.1.1 RTT : $($report.ProxyFingerprint.CachedUDP11Ms) ms (TTL=$($report.ProxyFingerprint.TTL11))"
+Write-Host "    - Min WAN DoH/DoT RTT       : $($report.ProxyFingerprint.MinWanEncryptedMs) ms | Shared Cache=$($report.ProxyFingerprint.SharedCacheDetected) | Multi-Upstream=$($report.ProxyFingerprint.MultiUpstreamForwarder)"
+if ($report.ProxyFingerprint.BlockSignature) {
+    Write-Host "    - Block Sinkhole Signature  : $($report.ProxyFingerprint.BlockSignature)"
+}
+if ($report.ProxyFingerprint.VersionBind) {
+    Write-Host "    - CHAOS version.bind        : $($report.ProxyFingerprint.VersionBind)"
+}
 
 Write-Host ""
 Write-Host "  Suspected Providers / Signals:"

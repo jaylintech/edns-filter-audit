@@ -49,15 +49,17 @@ Compile and drop `dns-filter-audit.exe` onto a Windows PC to run it—no Python,
 ### What `dns_audit` Checks (in ~2–6 seconds)
 
 1. **Local Host & Roaming Agents**: Reads configured DNS servers, probes loopback `127.0.0.1:53`, and checks running processes for Cisco Umbrella/Secure Client, DNSFilter, Cloudflare WARP, NextDNS, Zscaler, FortiClient, Tailscale, AdGuard, ScoutDNS, or DefensX.
-2. **Resolver Egress & Public IP Attribution**: Queries `whoami.ds.akahelp.net`, `o-o.myaddr.l.google.com`, `myip.opendns.com`, and `debug.opendns.com` across System DNS, UDP/53 (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`, `208.67.222.222`), and DoH, then performs reverse PTR + CIDR matching to identify upstream proxy/DNS providers.
-3. **EDNS0 Survival & Transparent Interception**: Compares UDP/53 vs. DoH `NSID` (Option 3), `COOKIE` (Option 10), `Geo-ECS` (Option 8 US vs. EU steering on `8.8.8.8`), and live `EDE` (Option 15 on `dnssec-failed.org`).
-4. **Content Filtering, SafeSearch & Canaries**: Tests benign canary domains across System DNS, UDP/53 `8.8.8.8`, and DoH to distinguish **System-DNS filtering** from **transparent inline network filtering**:
+2. **Resolver Egress & Public IP Attribution**: Queries `whoami.ds.akahelp.net`, `o-o.myaddr.l.google.com`, `myip.opendns.com`, and `debug.opendns.com` across System DNS, UDP/53 (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`, `208.67.222.222`), and DoH, then performs reverse PTR + IPv4/IPv6 CIDR matching to identify upstream proxy/DNS providers.
+3. **LAN vs. ISP/Cloud Proxy Localization & Ad-Blocker Fingerprinting**: Measures cached UDP/53 `8.8.8.8` vs. `1.1.1.1` latency and TTL sharing (vs. WAN DoH/DoT RTT), probes `CHAOS TXT version.bind`, checks multi-upstream forwarding, and inspects sinkhole TTLs on benign ad domains (`doubleclick.net`, `pagead2.googlesyndication.com`) to distinguish **local LAN ad-blockers** (e.g. AdGuard Home `0.0.0.0` TTL=10, Pi-hole `0.0.0.0` TTL=2) from **ISP/cloud filters**.
+4. **EDNS0 Survival & Transparent Interception**: Compares UDP/53 vs. DoH `NSID` (Option 3), `COOKIE` (Option 10), `Geo-ECS` (Option 8 US vs. EU steering on `8.8.8.8`), and live `EDE` (Option 15 on `dnssec-failed.org`).
+5. **Content Filtering, SafeSearch & Canaries**: Tests benign canary domains across System DNS, UDP/53 `8.8.8.8`, and DoH to distinguish **System-DNS filtering** from **transparent inline network filtering**:
    - `use-application-dns.net` (Mozilla DoH opt-out canary)
    - `mask.icloud.com` (Apple iCloud Private Relay block canary)
+   - `doubleclick.net` & `pagead2.googlesyndication.com` (benign ad-blocker sinkhole & TTL checks)
    - `www.google.com`, `www.bing.com`, `www.youtube.com` (forced SafeSearch / Restricted Mode VIPs & CNAMEs)
-   - `internetbadguys.com` & `malware.testcategory.com` (benign phishing/malware test domains)
+   - `internetbadguys.com` & `malware.testcategory.com` (benign phishing/malware test domains; opt-in on `dns-filter-audit-quiet.ps1`)
    - `dnssec-failed.org` (DNSSEC validation check)
-5. **Encrypted DNS & TCP/53 Reachability**: Checks whether DoH (443), DoT (853), and TCP/53 are reachable or blocked.
+6. **Encrypted DNS & TCP/53 Reachability**: Checks whether DoH (443), DoT (853), and TCP/53 are reachable or blocked.
 
 ### Building / Cross-Compiling from `dns_audit/`
 

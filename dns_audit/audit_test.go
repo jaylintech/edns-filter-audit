@@ -133,21 +133,44 @@ func TestVendorFingerprintingAndVerdict(t *testing.T) {
 	if v := MatchVendorByIP(net.ParseIP("162.158.125.12").String()); !containsStr(v, "Cloudflare / Cloudflare Gateway") {
 		t.Fatalf("expected Cloudflare match, got %v", v)
 	}
+	if v := MatchVendorByIP("2400:cb00:11:1024::6ca2:dab6"); !containsStr(v, "Cloudflare / Cloudflare Gateway") {
+		t.Fatalf("expected IPv6 Cloudflare match, got %v", v)
+	}
+	if v := MatchVendorByIP("2001:5e8:e0:3:9999::4"); !containsStr(v, "Quad9") {
+		t.Fatalf("expected IPv6 Quad9 match, got %v", v)
+	}
+	if v := MatchVendorByIP("2607:f8b0:400d:c0f::12c"); !containsStr(v, "Google Public DNS") {
+		t.Fatalf("expected IPv6 Google match, got %v", v)
+	}
+
+	// CHAOS class query wire round-trip
+	cq, err := BuildQueryWithClass("version.bind", QTypeTXT, 3, false)
+	if err != nil {
+		t.Fatalf("BuildQueryWithClass failed: %v", err)
+	}
+	cwire, err := EncodeMessage(cq)
+	if err != nil {
+		t.Fatalf("EncodeMessage CHAOS failed: %v", err)
+	}
+	cparsed, err := DecodeMessage(cwire)
+	if err != nil || cparsed.Questions[0].QClass != 3 {
+		t.Fatalf("expected QClass=3 after round-trip, got %+v err=%v", cparsed, err)
+	}
+
 	agents := matchKnownAgents([]string{"svchost.exe", "UmbrellaRoamingClient.exe", "warp-svc.exe"})
 	if len(agents) != 2 {
 		t.Fatalf("expected 2 matched agents, got %+v", agents)
 	}
 
-	// Verdict synthesis: NSID stripped on UDP/53 + 8.8.8.8 exiting via 162.158.125.12
+	// Verdict synthesis: LOCAL_LAN_PROXY + AdGuard Home (0.0.0.0 TTL=10) + IPv6 Cloudflare upstream
 	rep := &AuditReport{
 		EgressProbes: []EgressProbeResult{
-			{Target: "Cloudflare 1.1.1.1", Transport: "UDP/53", EgressIP: "147.72.242.4"},
-			{Target: "Google 8.8.8.8", Transport: "UDP/53", EgressIP: "162.158.125.12"},
+			{Target: "Cloudflare 1.1.1.1", Transport: "UDP/53", EgressIP: "2400:cb00:11:1024::6ca2:dab6"},
+			{Target: "Google 8.8.8.8", Transport: "UDP/53", EgressIP: "2400:cb00:11:1024::6ca2:dab6"},
 			{Target: "Cloudflare DoH", Transport: "DoH", PublicIP: "146.135.0.40"},
 		},
 		EgressIPs: []EgressIPInfo{
-			{IP: "162.158.125.12", Vendors: []string{"Cloudflare / Cloudflare Gateway"}},
-			{IP: "147.72.242.4", PTR: "res700.rrdns.quad9.net.", Vendors: []string{"Quad9"}},
+			{IP: "2400:cb00:11:1024::6ca2:dab6", Vendors: []string{"Cloudflare / Cloudflare Gateway"}},
 		},
 		EDNSChecks: EDNSProbeSuite{
 			NSIDs: []NSIDResult{
@@ -155,7 +178,22 @@ func TestVendorFingerprintingAndVerdict(t *testing.T) {
 				{Target: "Cloudflare DoH", Transport: "DoH", NSID: "yyz06"},
 			},
 		},
+		ProxyFingerprint: ProxyFingerprint{
+			CachedUDP88Ms:       1,
+			TTL88:               120,
+			CachedUDP11Ms:       1,
+			TTL11:               120,
+			SharedCacheDetected: true,
+		},
+		Reachability: []ReachabilityCheck{
+			{Name: "Cloudflare DoH", Protocol: "DoH", Reachable: true, LatencyMs: 45},
+		},
 		FilterChecks: []FilterCheckResult{
+			{
+				CheckName:   "Ad-Blocker Test (DoubleClick)",
+				PublicUDP88: &FilterProbeObservation{Status: "BLOCKED", RCode: "NOERROR", IPs: []string{"0.0.0.0"}, MinTTL: 10},
+				DoHBaseline: &FilterProbeObservation{Status: "NORMAL", RCode: "NOERROR", IPs: []string{"142.250.1.1"}, MinTTL: 300},
+			},
 			{
 				CheckName: "Umbrella Phishing Test",
 				SystemDNS: &FilterProbeObservation{Status: "NORMAL", Vendors: []string{"Cisco Umbrella / OpenDNS"}},
@@ -166,6 +204,12 @@ func TestVendorFingerprintingAndVerdict(t *testing.T) {
 	if verdict.InterceptionStatus != "TRANSPARENT_UDP53_INTERCEPTION" {
 		t.Fatalf("expected TRANSPARENT_UDP53_INTERCEPTION, got %s", verdict.InterceptionStatus)
 	}
+	if verdict.InterceptorLocation != "LOCAL_LAN_PROXY" {
+		t.Fatalf("expected LOCAL_LAN_PROXY, got %s", verdict.InterceptorLocation)
+	}
+	if !strings.Contains(verdict.LikelyFilterEngine, "AdGuard Home") {
+		t.Fatalf("expected AdGuard Home diagnosis, got %s", verdict.LikelyFilterEngine)
+	}
 	if verdict.EDNSRoamingStatus != "STRIPPED_ON_UDP53_USE_DOH_OR_DOT" {
 		t.Fatalf("expected STRIPPED_ON_UDP53_USE_DOH_OR_DOT, got %s", verdict.EDNSRoamingStatus)
 	}
@@ -173,5 +217,12 @@ func TestVendorFingerprintingAndVerdict(t *testing.T) {
 		if sp.Vendor == "Cisco Umbrella / OpenDNS" {
 			t.Fatalf("unexpected false-positive provider from NORMAL probe: %+v", sp)
 		}
+	}
+
+	// Pi-hole TTL=2 fingerprint test
+	rep.FilterChecks[0].PublicUDP88.MinTTL = 2
+	verdictPi := synthesizeVerdict(rep)
+	if !strings.Contains(verdictPi.LikelyFilterEngine, "Pi-hole") {
+		t.Fatalf("expected Pi-hole diagnosis for TTL=2, got %s", verdictPi.LikelyFilterEngine)
 	}
 }

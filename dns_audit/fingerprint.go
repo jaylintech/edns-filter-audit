@@ -89,6 +89,24 @@ func buildVendorCIDRRules() []vendorCIDRRule {
 		{"185.228.168.0/23", "CleanBrowsing"},
 		{"76.76.2.0/24", "Control D"},
 		{"94.140.14.0/23", "AdGuard DNS"},
+		// IPv6 Provider Prefixes
+		{"2400:cb00::/32", "Cloudflare / Cloudflare Gateway"},
+		{"2606:4700::/32", "Cloudflare / Cloudflare Gateway"},
+		{"2803:f800::/32", "Cloudflare / Cloudflare Gateway"},
+		{"2a06:98c0::/29", "Cloudflare / Cloudflare Gateway"},
+		{"2607:f8b0::/32", "Google Public DNS"},
+		{"2001:4860::/32", "Google Public DNS"},
+		{"2a00:1450::/32", "Google Public DNS"},
+		{"2404:6800::/32", "Google Public DNS"},
+		{"2620:fe::/48", "Quad9"},
+		{"2001:5e8::/32", "Quad9"},
+		{"2620:119::/32", "Cisco Umbrella / OpenDNS"},
+		{"2620:0:ccc::/48", "Cisco Umbrella / OpenDNS"},
+		{"2620:0:ccd::/48", "Cisco Umbrella / OpenDNS"},
+		{"2001:558::/32", "Comcast Xfinity / Business DNS"},
+		{"2a07:a8c0::/32", "NextDNS"},
+		{"2a10:50c0::/32", "AdGuard DNS"},
+		{"2606:1a40::/32", "Control D"},
 	}
 	var out []vendorCIDRRule
 	for _, r := range raw {

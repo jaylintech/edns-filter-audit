@@ -71,8 +71,26 @@ func printSection(title string) {
 func printTextReport(r *AuditReport) {
 	printSection("VERDICT SUMMARY")
 	fmt.Printf("  Interception Status : %s\n", r.Verdict.InterceptionStatus)
+	fmt.Printf("  Interceptor Location: %s\n", valueOrDash(r.Verdict.InterceptorLocation))
+	fmt.Printf("  Likely Filter Engine: %s\n", valueOrDash(r.Verdict.LikelyFilterEngine))
 	fmt.Printf("  EDNS Roaming Status : %s\n", r.Verdict.EDNSRoamingStatus)
+	if len(r.Verdict.UpstreamResolvers) > 0 {
+		fmt.Printf("  Upstream Resolvers  : %s\n", strings.Join(r.Verdict.UpstreamResolvers, ", "))
+	}
 	fmt.Printf("  Audit Duration      : %d ms\n", r.DurationMs)
+
+	fmt.Println("\n  Proxy Localization Metrics:")
+	fmt.Printf("    - Cached UDP/53 8.8.8.8 RTT : %d ms (TTL=%d) | 1.1.1.1 RTT : %d ms (TTL=%d)\n",
+		r.ProxyFingerprint.CachedUDP88Ms, r.ProxyFingerprint.TTL88,
+		r.ProxyFingerprint.CachedUDP11Ms, r.ProxyFingerprint.TTL11)
+	fmt.Printf("    - Min WAN DoH/DoT RTT       : %d ms | Shared Cache=%v | Multi-Upstream=%v\n",
+		r.ProxyFingerprint.MinWanEncryptedMs, r.ProxyFingerprint.SharedCacheDetected, r.ProxyFingerprint.MultiUpstreamForwarder)
+	if r.ProxyFingerprint.BlockSignature != "" {
+		fmt.Printf("    - Block Sinkhole Signature  : %s\n", r.ProxyFingerprint.BlockSignature)
+	}
+	if r.ProxyFingerprint.VersionBind != "" {
+		fmt.Printf("    - CHAOS version.bind        : %s\n", r.ProxyFingerprint.VersionBind)
+	}
 
 	fmt.Println("\n  Suspected Providers / Signals:")
 	if len(r.Verdict.SuspectedProviders) == 0 {

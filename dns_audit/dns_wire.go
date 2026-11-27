@@ -702,6 +702,10 @@ func ReversePTRName(ipStr string) (string, error) {
 }
 
 func BuildQuery(qname string, qtype uint16, doBit bool, options ...EDNSOption) (*DNSMessage, error) {
+	return BuildQueryWithClass(qname, qtype, 1, doBit, options...)
+}
+
+func BuildQueryWithClass(qname string, qtype uint16, qclass uint16, doBit bool, options ...EDNSOption) (*DNSMessage, error) {
 	var tx [2]byte
 	if _, err := rand.Read(tx[:]); err != nil {
 		return nil, err
@@ -711,7 +715,7 @@ func BuildQuery(qname string, qtype uint16, doBit bool, options ...EDNSOption) (
 			TXID: binary.BigEndian.Uint16(tx[:]),
 			RD:   true,
 		},
-		Questions: []DNSQuestion{{QName: qname, QType: qtype, QClass: 1}},
+		Questions: []DNSQuestion{{QName: qname, QType: qtype, QClass: qclass}},
 		OPT: &OPTRecord{
 			UDPPayloadSize: 1232,
 			DOBit:          doBit,
