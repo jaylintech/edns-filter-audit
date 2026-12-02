@@ -37,3 +37,7 @@ func DetectLocalAgents() []LocalAgent {
 func ShouldPauseOnExit() bool {
 	return false
 }
+
+func GetLocalFirewallInfo() LocalFirewallInfo {
+	return LocalFirewallInfo{Available: false}
+}

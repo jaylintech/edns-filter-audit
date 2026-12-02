@@ -16,7 +16,10 @@ param(
     [int]$TimeoutMs = 3000,
     [switch]$Json,
     [string]$OutFile = "",
-    [switch]$IncludeCategoryTests
+    [switch]$IncludeCategoryTests,
+    [switch]$SkipPorts,
+    [string]$PortHost = "",
+    [int[]]$Ports = @()
 )
 
 Set-StrictMode -Version Latest
@@ -1392,6 +1395,345 @@ $proxyFingerprint = [PSCustomObject]@{
     LocationHint           = $locationHint
 }
 
+# ==============================================================================
+# 6. Outbound Port & PC-vs-Router Firewall Audit
+# ==============================================================================
+function Get-LocalFirewallInfoQuiet {
+    $profilesList = New-Object System.Collections.Generic.List[object]
+    $blockRulesList = New-Object System.Collections.Generic.List[object]
+    $avail = $false
+    $fwErr = ""
+
+    try {
+        $profs = @(Get-NetFirewallProfile -ErrorAction Stop)
+        $avail = $true
+        foreach ($p in $profs) {
+            $defOut = if ($p.DefaultOutboundAction -eq "Block") { "Block" } else { "Allow" }
+            $profilesList.Add([PSCustomObject]@{
+                Name                  = [string]$p.Name
+                Enabled               = [bool]$p.Enabled
+                DefaultOutboundAction = $defOut
+            })
+        }
+
+        $rules = @(Get-NetFirewallRule -Direction Outbound -Action Block -Enabled True -ErrorAction SilentlyContinue)
+        foreach ($r in $rules) {
+            $sf = $r | Get-NetFirewallSecurityFilter -ErrorAction SilentlyContinue
+            if ($sf -and $sf.LocalUser -and $sf.LocalUser -ne "Any") { continue }
+            $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+            $af = $r | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue
+            if ($af -and $af.Package -and $af.Package -ne "Any") { continue }
+            $proto = if ($pf -and $pf.Protocol) { [string]$pf.Protocol } else { "Any" }
+            $rports = if ($pf -and $pf.RemotePort) { @($pf.RemotePort | ForEach-Object { [string]$_ }) } else { @("Any") }
+            $prog = if ($af -and $af.Program -and $af.Program -ne "Any") { [string]$af.Program } else { "" }
+            $rname = if ($r.DisplayName) { [string]$r.DisplayName } else { [string]$r.Name }
+            $blockRulesList.Add([PSCustomObject]@{
+                Name        = $rname
+                Protocol    = $proto
+                RemotePorts = $rports
+                App         = $prog
+            })
+        }
+    } catch {
+        $fwErr = $_.Exception.Message
+    }
+
+    return [PSCustomObject]@{
+        Available  = $avail
+        Profiles   = $profilesList.ToArray()
+        BlockRules = $blockRulesList.ToArray()
+        Error      = $fwErr
+    }
+}
+
+function Test-FirewallRuleMatchesPort {
+    param($Rule, [string]$Proto, [int]$Port)
+    if ($Rule.Protocol -ne "Any" -and ($Rule.Protocol -ine $Proto)) { return $false }
+    if ($Rule.App) {
+        # App-specific rules only block our probe if targeting PowerShell itself
+        $appBase = [System.IO.Path]::GetFileName($Rule.App)
+        if ($appBase -notmatch '^(powershell|pwsh)(\.exe)?$') { return $false }
+    }
+    foreach ($rp in @($Rule.RemotePorts)) {
+        $clean = ([string]$rp).Trim()
+        if (-not $clean -or $clean -eq "*" -or $clean -ieq "Any") { return $true }
+        if ($clean -match '^(\d+)-(\d+)$') {
+            $lo = [int]$Matches[1]; $hi = [int]$Matches[2]
+            if ($Port -ge $lo -and $Port -le $hi) { return $true }
+        } elseif ($clean -match '^\d+$') {
+            if ([int]$clean -eq $Port) { return $true }
+        }
+    }
+    return $false
+}
+
+function Find-MatchingPCBlockRule {
+    param($FwInfo, [string]$Proto, [int]$Port)
+    foreach ($rule in @($FwInfo.BlockRules)) {
+        if (Test-FirewallRuleMatchesPort -Rule $rule -Proto $Proto -Port $Port) {
+            return [string]$rule.Name
+        }
+    }
+    return ""
+}
+
+function Test-DefaultOutboundBlock {
+    param($FwInfo)
+    foreach ($p in @($FwInfo.Profiles)) {
+        if ($p.Enabled -and $p.DefaultOutboundAction -eq "Block") { return $true }
+    }
+    return $false
+}
+
+function Resolve-PortHostIP {
+    param([string]$HostName, [int]$Timeout)
+    $parsed = $null
+    if ([System.Net.IPAddress]::TryParse($HostName, [ref]$parsed)) { return $HostName }
+    try {
+        $dohRes = Send-DnsDoH -QueryBytes (New-DnsQueryBytes -QName $HostName -QType 1) -Url "https://cloudflare-dns.com/dns-query" -Timeout $Timeout
+        if ($null -ne $dohRes.Response) {
+            foreach ($ans in @($dohRes.Response.Answers)) {
+                if ($ans.IP) { return $ans.IP }
+            }
+        }
+    } catch {
+    }
+    try {
+        $addrs = [System.Net.Dns]::GetHostAddresses($HostName)
+        foreach ($a in $addrs) {
+            if ($a.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) { return $a.ToString() }
+        }
+        if (@($addrs).Count -gt 0) { return $addrs[0].ToString() }
+    } catch {
+    }
+    return ""
+}
+
+function Probe-TcpPortQuiet {
+    param([string]$Target, [int]$Port, [int]$Timeout)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $client.BeginConnect($Target, $Port, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne($Timeout, $false)) {
+            $sw.Stop()
+            return [PSCustomObject]@{ Open = $false; LatencyMs = [int]$sw.ElapsedMilliseconds; SocketCode = 10060; Error = "TCP connect timeout" }
+        }
+        $client.EndConnect($iar)
+        $sw.Stop()
+        return [PSCustomObject]@{ Open = $true; LatencyMs = [int]$sw.ElapsedMilliseconds; SocketCode = 0; Error = "" }
+    } catch {
+        $sw.Stop()
+        $ex = $_.Exception
+        $sockCode = 0
+        $cur = $ex
+        while ($null -ne $cur) {
+            if ($cur -is [System.Net.Sockets.SocketException]) {
+                $sockCode = [int]$cur.ErrorCode
+                break
+            }
+            $cur = $cur.InnerException
+        }
+        return [PSCustomObject]@{ Open = $false; LatencyMs = [int]$sw.ElapsedMilliseconds; SocketCode = $sockCode; Error = $ex.Message }
+    } finally {
+        $client.Close()
+    }
+}
+
+function Probe-UdpPayloadQuiet {
+    param([string]$Target, [int]$Port, [byte[]]$Payload, [int]$MinResp, [int]$Timeout)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $udp = New-Object System.Net.Sockets.UdpClient
+    try {
+        $udp.Client.ReceiveTimeout = $Timeout
+        $udp.Client.SendTimeout = $Timeout
+        $udp.Connect($Target, $Port)
+        $null = $udp.Send($Payload, $Payload.Length)
+        $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+        $resp = $udp.Receive([ref]$ep)
+        $sw.Stop()
+        if ($resp.Length -lt $MinResp) {
+            return [PSCustomObject]@{ Open = $false; LatencyMs = [int]$sw.ElapsedMilliseconds; SocketCode = 0; Error = "Short UDP response ($($resp.Length) bytes)" }
+        }
+        return [PSCustomObject]@{ Open = $true; LatencyMs = [int]$sw.ElapsedMilliseconds; SocketCode = 0; Error = "" }
+    } catch {
+        $sw.Stop()
+        $ex = $_.Exception
+        $sockCode = 0
+        $cur = $ex
+        while ($null -ne $cur) {
+            if ($cur -is [System.Net.Sockets.SocketException]) {
+                $sockCode = [int]$cur.ErrorCode
+                break
+            }
+            $cur = $cur.InnerException
+        }
+        return [PSCustomObject]@{ Open = $false; LatencyMs = [int]$sw.ElapsedMilliseconds; SocketCode = $sockCode; Error = $ex.Message }
+    } finally {
+        $udp.Close()
+    }
+}
+
+$portAudit = $null
+$portAuditSummary = ""
+if (-not $SkipPorts) {
+    $probeTimeout = [Math]::Min($TimeoutMs, 2500)
+    $targetHost = if ([string]::IsNullOrWhiteSpace($PortHost)) { "portquiz.net" } else { $PortHost.Trim() }
+    $localFw = Get-LocalFirewallInfoQuiet
+    $targetIP = Resolve-PortHostIP -HostName $targetHost -Timeout $probeTimeout
+
+    $portSpecs = New-Object System.Collections.Generic.List[object]
+    $defaultTcpPorts = @(
+        @{ Port = 691; Service = "Barracuda VPN (TINA)" },
+        @{ Port = 80; Service = "HTTP Web" },
+        @{ Port = 443; Service = "HTTPS / SSL VPN" },
+        @{ Port = 587; Service = "SMTP Submission" },
+        @{ Port = 853; Service = "DNS-over-TLS (DoT)" },
+        @{ Port = 993; Service = "IMAPS Secure Mail" },
+        @{ Port = 1194; Service = "OpenVPN (TCP)" },
+        @{ Port = 1723; Service = "PPTP VPN" },
+        @{ Port = 3389; Service = "RDP Remote Desktop" },
+        @{ Port = 4500; Service = "IPsec NAT-T Check" },
+        @{ Port = 8443; Service = "Alt HTTPS / SSL VPN" }
+    )
+    $seenTcp = New-Object System.Collections.Generic.HashSet[int]
+    foreach ($dt in $defaultTcpPorts) {
+        $null = $seenTcp.Add([int]$dt.Port)
+        $portSpecs.Add(@{ Port = [int]$dt.Port; Protocol = "TCP"; Service = $dt.Service; TargetHost = $targetHost; Method = "tcp" })
+    }
+    foreach ($ep in @($Ports)) {
+        if ($ep -ge 1 -and $ep -le 65535 -and $seenTcp.Add([int]$ep)) {
+            $portSpecs.Add(@{ Port = [int]$ep; Protocol = "TCP"; Service = "Custom TCP/$ep"; TargetHost = $targetHost; Method = "tcp" })
+        }
+    }
+    $portSpecs.Add(@{ Port = 123; Protocol = "UDP"; Service = "NTP Time Sync"; TargetHost = "time.cloudflare.com"; Method = "ntp" })
+    $portSpecs.Add(@{ Port = 3478; Protocol = "UDP"; Service = "STUN / VoIP / Teams"; TargetHost = "stun.cloudflare.com"; Method = "stun" })
+
+    $ipCache = @{}
+    if ($targetIP) { $ipCache[$targetHost] = $targetIP }
+    foreach ($ps in $portSpecs) {
+        if (-not $ipCache.ContainsKey($ps.TargetHost)) {
+            $rip = Resolve-PortHostIP -HostName $ps.TargetHost -Timeout $probeTimeout
+            if ($rip) { $ipCache[$ps.TargetHost] = $rip }
+        }
+    }
+
+    $portResults = New-Object System.Collections.Generic.List[object]
+    $defOutBlock = Test-DefaultOutboundBlock -FwInfo $localFw
+    foreach ($ps in $portSpecs) {
+        $dest = if ($ipCache.ContainsKey($ps.TargetHost)) { $ipCache[$ps.TargetHost] } else { $ps.TargetHost }
+        $pr = switch ($ps.Method) {
+            "tcp" { Probe-TcpPortQuiet -Target $dest -Port $ps.Port -Timeout $probeTimeout }
+            "ntp" {
+                $ntpPkt = New-Object byte[] 48
+                $ntpPkt[0] = 0x1B
+                Probe-UdpPayloadQuiet -Target $dest -Port $ps.Port -Payload $ntpPkt -MinResp 12 -Timeout $probeTimeout
+            }
+            "stun" {
+                $stunPkt = New-Object byte[] 20
+                $stunPkt[0] = 0x00; $stunPkt[1] = 0x01; $stunPkt[2] = 0x00; $stunPkt[3] = 0x00
+                $stunPkt[4] = 0x21; $stunPkt[5] = 0x12; $stunPkt[6] = 0xA4; $stunPkt[7] = 0x42
+                $txid = Get-RandomBytes -Count 12
+                [Array]::Copy($txid, 0, $stunPkt, 8, 12)
+                Probe-UdpPayloadQuiet -Target $dest -Port $ps.Port -Payload $stunPkt -MinResp 20 -Timeout $probeTimeout
+            }
+        }
+
+        if ($pr.Open) {
+            $portResults.Add([PSCustomObject]@{
+                Port        = $ps.Port
+                Protocol    = $ps.Protocol
+                Service     = $ps.Service
+                Target      = "$($ps.TargetHost):$($ps.Port)"
+                Status      = "OPEN"
+                Blocker     = "NONE"
+                MatchedRule = ""
+                LatencyMs   = $pr.LatencyMs
+                Error       = ""
+            })
+        } else {
+            $matchedRule = Find-MatchingPCBlockRule -FwInfo $localFw -Proto $ps.Protocol -Port $ps.Port
+            $errLow = $pr.Error.ToLowerInvariant()
+            $blocker = "ROUTER_OR_ISP (timeout/drop)"
+            if ($pr.SocketCode -eq 10013 -or $errLow.Contains("access permissions") -or $errLow.Contains("access is denied")) {
+                $blocker = "PC_FIREWALL"
+                if (-not $matchedRule) { $matchedRule = "Local socket blocked by OS firewall/security policy (WSAEACCES 10013)" }
+            } elseif ($matchedRule) {
+                $blocker = "PC_FIREWALL"
+            } elseif ($defOutBlock) {
+                $blocker = "PC_FIREWALL"
+                $matchedRule = "Windows Firewall DefaultOutboundAction=Block"
+            } elseif ($pr.SocketCode -in @(10061, 10051, 10065) -or $errLow.Contains("refused") -or $errLow.Contains("unreachable")) {
+                $blocker = "ROUTER_OR_ISP (active reject)"
+            }
+            $portResults.Add([PSCustomObject]@{
+                Port        = $ps.Port
+                Protocol    = $ps.Protocol
+                Service     = $ps.Service
+                Target      = "$($ps.TargetHost):$($ps.Port)"
+                Status      = "BLOCKED"
+                Blocker     = $blocker
+                MatchedRule = $matchedRule
+                LatencyMs   = $pr.LatencyMs
+                Error       = $pr.Error
+            })
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($PortHost) -and $dohOk -gt 0) {
+        $p80Down = @($portResults | Where-Object { $_.Protocol -eq "TCP" -and $_.Port -eq 80 -and $_.Status -eq "BLOCKED" -and $_.Blocker -ne "PC_FIREWALL" }).Count -gt 0
+        $p443Down = @($portResults | Where-Object { $_.Protocol -eq "TCP" -and $_.Port -eq 443 -and $_.Status -eq "BLOCKED" -and $_.Blocker -ne "PC_FIREWALL" }).Count -gt 0
+        if ($p80Down -and $p443Down) {
+            foreach ($r in $portResults) {
+                if ($r.Protocol -eq "TCP" -and $r.Status -eq "BLOCKED" -and $r.Blocker -ne "PC_FIREWALL") {
+                    $r.Blocker = "TARGET_UNREACHABLE"
+                }
+            }
+        }
+    }
+
+    $udpWarnings = New-Object System.Collections.Generic.List[string]
+    foreach ($vp in @(
+        @{ Port = 691; Desc = "Barracuda VPN UDP/691" },
+        @{ Port = 500; Desc = "IKEv2/IPsec UDP/500" },
+        @{ Port = 4500; Desc = "IPsec NAT-T UDP/4500" },
+        @{ Port = 1194; Desc = "OpenVPN UDP/1194" },
+        @{ Port = 51820; Desc = "WireGuard UDP/51820" }
+    )) {
+        $m = Find-MatchingPCBlockRule -FwInfo $localFw -Proto "UDP" -Port $vp.Port
+        if ($m) { $udpWarnings.Add("$($vp.Desc) matched local Windows Firewall block rule `"$m`"") }
+    }
+    if ($defOutBlock) {
+        $udpWarnings.Add("Windows Firewall has DefaultOutboundAction=Block on an active profile")
+    }
+
+    $pcBlk = @($portResults | Where-Object { $_.Status -eq "BLOCKED" -and $_.Blocker -eq "PC_FIREWALL" } | ForEach-Object { "$($_.Protocol)/$($_.Port)" })
+    $rtrBlk = @($portResults | Where-Object { $_.Status -eq "BLOCKED" -and $_.Blocker -notin @("PC_FIREWALL", "TARGET_UNREACHABLE") } | ForEach-Object { "$($_.Protocol)/$($_.Port)" })
+    $tgtBlk = @($portResults | Where-Object { $_.Status -eq "BLOCKED" -and $_.Blocker -eq "TARGET_UNREACHABLE" } | ForEach-Object { "$($_.Protocol)/$($_.Port)" })
+    $openCnt = @($portResults | Where-Object { $_.Status -eq "OPEN" }).Count
+    $tcp691Open = @($portResults | Where-Object { $_.Protocol -eq "TCP" -and $_.Port -eq 691 -and $_.Status -eq "OPEN" }).Count -gt 0
+
+    if ($pcBlk.Count -eq 0 -and $rtrBlk.Count -eq 0 -and $tgtBlk.Count -eq 0 -and $udpWarnings.Count -eq 0) {
+        $portAuditSummary = if ($tcp691Open) { "All $openCnt tested ports OPEN (including Barracuda VPN TCP/691)" } else { "All $openCnt tested ports OPEN" }
+    } else {
+        $sParts = New-Object System.Collections.Generic.List[string]
+        if ($pcBlk.Count -gt 0) { $sParts.Add("Blocked by PC Firewall: " + [string]::Join(", ", $pcBlk)) }
+        if ($rtrBlk.Count -gt 0) { $sParts.Add("Blocked by Router/ISP: " + [string]::Join(", ", $rtrBlk)) }
+        if ($tgtBlk.Count -gt 0) { $sParts.Add("Target unreachable (DoH up): " + [string]::Join(", ", $tgtBlk)) }
+        if ($udpWarnings.Count -gt 0) { $sParts.Add("$($udpWarnings.Count) local VPN UDP firewall warning(s)") }
+        $portAuditSummary = [string]::Join(" | ", $sParts)
+    }
+
+    $portAudit = [PSCustomObject]@{
+        TargetHost       = $targetHost
+        TargetIP         = $targetIP
+        LocalFirewall    = $localFw
+        Results          = $portResults.ToArray()
+        LocalUDPWarnings = $udpWarnings.ToArray()
+        Summary          = $portAuditSummary
+    }
+}
+
 $auditWatch.Stop()
 $report = [PSCustomObject]@{
     Timestamp          = (Get-Date).ToString("o")
@@ -1409,11 +1751,13 @@ $report = [PSCustomObject]@{
     ProxyFingerprint   = $proxyFingerprint
     PolicyChecks       = $policyResults.ToArray()
     Reachability       = $reachResults.ToArray()
+    PortAudit          = $portAudit
     Verdict            = [PSCustomObject]@{
         InterceptionStatus  = $interceptionStatus
         InterceptorLocation = $locationHint
         LikelyFilterEngine  = $likelyEngine
         EdnsRoamingStatus   = $ednsStatus
+        PortAuditSummary    = $portAuditSummary
         UpstreamResolvers   = $upstreamResolvers
         SuspectedProviders  = $suspectedProviders.ToArray()
         FilteringSummary    = $summaryLines.ToArray()
@@ -1453,6 +1797,9 @@ Write-Host "  Interception Status : $($report.Verdict.InterceptionStatus)"
 Write-Host "  Interceptor Location: $($report.Verdict.InterceptorLocation)"
 Write-Host "  Likely Filter Engine: $($report.Verdict.LikelyFilterEngine)"
 Write-Host "  EDNS Roaming Status : $($report.Verdict.EdnsRoamingStatus)"
+if ($report.Verdict.PortAuditSummary) {
+    Write-Host "  Port Audit Summary  : $($report.Verdict.PortAuditSummary)"
+}
 if (@($report.Verdict.UpstreamResolvers).Count -gt 0) {
     Write-Host "  Upstream Resolvers  : $([string]::Join(', ', @($report.Verdict.UpstreamResolvers)))"
 }
@@ -1552,5 +1899,34 @@ foreach ($rc in $report.Reachability) {
     $st = if ($rc.Reachable) { "REACHABLE" } else { "BLOCKED/ERR" }
     $det = if ($rc.Reachable) { "$($rc.LatencyMs) ms" } else { $rc.Error }
     Write-Host ("  - {0,-20} [{1,-6}] {2,-12} ({3})" -f $rc.Name, $rc.Protocol, $st, $det)
+}
+
+if ($null -ne $report.PortAudit) {
+    Print-Header "6. OUTBOUND PORT & FIREWALL AUDIT (PC vs. ROUTER/ISP)"
+    $tInfo = if ($report.PortAudit.TargetIP) { "$($report.PortAudit.TargetHost) ($($report.PortAudit.TargetIP))" } else { $report.PortAudit.TargetHost }
+    Write-Host "  TCP Probe Target    : $tInfo"
+    if ($report.PortAudit.LocalFirewall.Available) {
+        $pStrs = @($report.PortAudit.LocalFirewall.Profiles | ForEach-Object {
+            $st = if ($_.Enabled) { "On" } else { "Off" }
+            "$($_.Name)=$st(Out:$($_.DefaultOutboundAction))"
+        })
+        Write-Host ("  PC Firewall Profiles: {0} (Outbound Block Rules: {1})" -f ([string]::Join(", ", $pStrs)), @($report.PortAudit.LocalFirewall.BlockRules).Count)
+    } else {
+        Write-Host "  PC Firewall Profiles: Not available"
+    }
+    Write-Host ""
+    foreach ($pr in @($report.PortAudit.Results)) {
+        if ($pr.Status -eq "OPEN") {
+            Write-Host ("  - {0,-3}/{1,-5} {2,-22} -> OPEN ({3} ms)" -f $pr.Protocol, $pr.Port, $pr.Service, $pr.LatencyMs)
+        } else {
+            $extra = if ($pr.MatchedRule) { "Rule: $($pr.MatchedRule)" } else { $pr.Error }
+            Write-Host ("  - {0,-3}/{1,-5} {2,-22} -> BLOCKED [{3}] ({4})" -f $pr.Protocol, $pr.Port, $pr.Service, $pr.Blocker, $extra)
+        }
+    }
+    if (@($report.PortAudit.LocalUDPWarnings).Count -gt 0) {
+        Write-Host ""
+        Write-Host "  Local VPN UDP Firewall Warnings:"
+        foreach ($w in @($report.PortAudit.LocalUDPWarnings)) { Write-Host "    ! $w" }
+    }
 }
 Write-Host ""

@@ -28,6 +28,7 @@ Use [`dns-filter-audit-quiet.ps1`](./dns-filter-audit-quiet.ps1) on managed clie
 powershell -NoProfile -ExecutionPolicy Bypass -File .\dns-filter-audit-quiet.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\dns-filter-audit-quiet.ps1 -Json -OutFile report.json
 powershell -NoProfile -ExecutionPolicy Bypass -File .\dns-filter-audit-quiet.ps1 -IncludeCategoryTests
+powershell -NoProfile -ExecutionPolicy Bypass -File .\dns-filter-audit-quiet.ps1 -PortHost vpn.example.com -Ports 691,8443
 ```
 
 ---
@@ -44,6 +45,8 @@ Compile and drop `dns-filter-audit.exe` onto a Windows PC to run it—no Python,
   .\dns-filter-audit.exe --no-pause
   .\dns-filter-audit.exe --json --out audit-report.json --no-pause
   .\dns-filter-audit.exe --timeout 5 --no-pause
+  .\dns-filter-audit.exe --port-host vpn.example.com --ports 691,8080 --no-pause
+  .\dns-filter-audit.exe --skip-ports --no-pause
   ```
 
 ### What `dns_audit` Checks (in ~2–6 seconds)
@@ -60,6 +63,7 @@ Compile and drop `dns-filter-audit.exe` onto a Windows PC to run it—no Python,
    - `internetbadguys.com` & `malware.testcategory.com` (benign phishing/malware test domains; opt-in on `dns-filter-audit-quiet.ps1`)
    - `dnssec-failed.org` (DNSSEC validation check)
 6. **Encrypted DNS & TCP/53 Reachability**: Checks whether DoH (443), DoT (853), and TCP/53 are reachable or blocked.
+7. **Outbound Port & PC-vs-Router Firewall Audit**: Probes Barracuda VPN (`TCP/691`) plus standard business/VPN/mail/UDP ports (`80`, `443`, `587`, `853`, `993`, `1194`, `1723`, `3389`, `4500`, `8443`, `UDP/123` NTP, `UDP/3478` STUN, plus custom `--ports`/`-Ports` against `portquiz.net` or `--port-host`/`-PortHost`), and inspects local Windows Firewall outbound `Block` rules + socket errors (`WSAEACCES 10013`) to distinguish **blocked by the PC (`PC_FIREWALL`)** vs. **blocked by the router/ISP (`ROUTER_OR_ISP`)**.
 
 ### Building / Cross-Compiling from `dns_audit/`
 

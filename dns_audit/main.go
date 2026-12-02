@@ -15,6 +15,9 @@ func main() {
 	outFile := flag.String("out", "", "Save JSON report to a file path")
 	timeoutSec := flag.Float64("timeout", 3.5, "Per-probe network timeout in seconds")
 	noPause := flag.Bool("no-pause", false, "Do not wait for Enter when launched from Explorer")
+	skipPorts := flag.Bool("skip-ports", false, "Skip outbound port & firewall audit")
+	portHost := flag.String("port-host", "", "Custom target host/IP for TCP port checks (default: portquiz.net)")
+	portsCSV := flag.String("ports", "", "Comma-separated extra TCP ports to probe (e.g., 691,8080,10443)")
 	flag.Parse()
 
 	timeout := time.Duration(*timeoutSec * float64(time.Second))
@@ -23,10 +26,15 @@ func main() {
 	}
 
 	if !*jsonOut {
-		fmt.Println("Running DNS & EDNS0 Content-Filter Audit (approx. 2-4 seconds)...")
+		fmt.Println("Running DNS, EDNS0 & Outbound Port Audit (approx. 3-6 seconds)...")
 	}
 
-	report := RunAudit(timeout)
+	report := RunAuditWithOptions(AuditOptions{
+		Timeout:    timeout,
+		SkipPorts:  *skipPorts,
+		PortHost:   *portHost,
+		ExtraPorts: ParseExtraPorts(*portsCSV),
+	})
 
 	if *outFile != "" {
 		raw, err := json.MarshalIndent(report, "", "  ")
@@ -74,6 +82,9 @@ func printTextReport(r *AuditReport) {
 	fmt.Printf("  Interceptor Location: %s\n", valueOrDash(r.Verdict.InterceptorLocation))
 	fmt.Printf("  Likely Filter Engine: %s\n", valueOrDash(r.Verdict.LikelyFilterEngine))
 	fmt.Printf("  EDNS Roaming Status : %s\n", r.Verdict.EDNSRoamingStatus)
+	if r.Verdict.PortAuditSummary != "" {
+		fmt.Printf("  Port Audit Summary  : %s\n", r.Verdict.PortAuditSummary)
+	}
 	if len(r.Verdict.UpstreamResolvers) > 0 {
 		fmt.Printf("  Upstream Resolvers  : %s\n", strings.Join(r.Verdict.UpstreamResolvers, ", "))
 	}
@@ -211,6 +222,47 @@ func printTextReport(r *AuditReport) {
 			detail = rc.Error
 		}
 		fmt.Printf("  - %-20s [%-6s] %-12s (%s)\n", rc.Name, rc.Protocol, status, detail)
+	}
+
+	if r.PortAudit != nil {
+		printSection("6. OUTBOUND PORT & FIREWALL AUDIT (PC vs. ROUTER/ISP)")
+		fmt.Printf("  TCP Probe Target    : %s", r.PortAudit.TargetHost)
+		if r.PortAudit.TargetIP != "" {
+			fmt.Printf(" (%s)", r.PortAudit.TargetIP)
+		}
+		fmt.Println()
+		if r.PortAudit.LocalFirewall.Available {
+			var profs []string
+			for _, p := range r.PortAudit.LocalFirewall.Profiles {
+				state := "Off"
+				if p.Enabled {
+					state = "On"
+				}
+				profs = append(profs, fmt.Sprintf("%s=%s(Out:%s)", p.Name, state, p.DefaultOutboundAction))
+			}
+			fmt.Printf("  PC Firewall Profiles: %s (Outbound Block Rules: %d)\n",
+				strings.Join(profs, ", "), len(r.PortAudit.LocalFirewall.BlockRules))
+		} else {
+			fmt.Println("  PC Firewall Profiles: Not available on this OS")
+		}
+		fmt.Println()
+		for _, pr := range r.PortAudit.Results {
+			if pr.Status == "OPEN" {
+				fmt.Printf("  - %-3s/%-5d %-22s -> OPEN (%d ms)\n", pr.Protocol, pr.Port, pr.Service, pr.LatencyMs)
+			} else {
+				extra := pr.Error
+				if pr.MatchedRule != "" {
+					extra = "Rule: " + pr.MatchedRule
+				}
+				fmt.Printf("  - %-3s/%-5d %-22s -> BLOCKED [%s] (%s)\n", pr.Protocol, pr.Port, pr.Service, pr.Blocker, extra)
+			}
+		}
+		if len(r.PortAudit.LocalUDPWarnings) > 0 {
+			fmt.Println("\n  Local VPN UDP Firewall Warnings:")
+			for _, w := range r.PortAudit.LocalUDPWarnings {
+				fmt.Printf("    ! %s\n", w)
+			}
+		}
 	}
 	fmt.Println()
 }

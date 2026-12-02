@@ -11,6 +11,13 @@ import (
 	"time"
 )
 
+type AuditOptions struct {
+	Timeout    time.Duration
+	SkipPorts  bool
+	PortHost   string
+	ExtraPorts []int
+}
+
 type AuditReport struct {
 	Timestamp        string              `json:"timestamp"`
 	Host             HostInfo            `json:"host"`
@@ -20,6 +27,7 @@ type AuditReport struct {
 	ProxyFingerprint ProxyFingerprint    `json:"proxy_fingerprint"`
 	FilterChecks     []FilterCheckResult `json:"filter_checks"`
 	Reachability     []ReachabilityCheck `json:"reachability"`
+	PortAudit        *PortAuditReport    `json:"port_audit,omitempty"`
 	Verdict          AuditVerdict        `json:"verdict"`
 	DurationMs       int64               `json:"duration_ms"`
 }
@@ -144,12 +152,21 @@ type AuditVerdict struct {
 	InterceptorLocation string              `json:"interceptor_location"`
 	LikelyFilterEngine  string              `json:"likely_filter_engine"`
 	EDNSRoamingStatus   string              `json:"edns_roaming_status"`
+	PortAuditSummary    string              `json:"port_audit_summary,omitempty"`
 	UpstreamResolvers   []string            `json:"upstream_resolvers,omitempty"`
 	SuspectedProviders  []SuspectedProvider `json:"suspected_providers"`
 	FilteringSummary    []string            `json:"filtering_summary"`
 }
 
 func RunAudit(timeout time.Duration) *AuditReport {
+	return RunAuditWithOptions(AuditOptions{Timeout: timeout})
+}
+
+func RunAuditWithOptions(opts AuditOptions) *AuditReport {
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 3500 * time.Millisecond
+	}
 	start := time.Now()
 	report := &AuditReport{
 		Timestamp: time.Now().Format(time.RFC3339),
@@ -159,9 +176,12 @@ func RunAudit(timeout time.Duration) *AuditReport {
 	report.Host = gatherHostInfo(timeout)
 	sysDNS := firstIPv4(report.Host.ConfiguredDNS)
 
-	// Run Stages 2, 3, 4, 5, plus LAN Proxy Localization concurrently
+	// Run Stages 2, 3, 4, 5, plus LAN Proxy Localization & Port Audit concurrently
 	var wg sync.WaitGroup
 	wg.Add(5)
+	if !opts.SkipPorts {
+		wg.Add(1)
+	}
 
 	go func() {
 		defer wg.Done()
@@ -189,9 +209,45 @@ func RunAudit(timeout time.Duration) *AuditReport {
 		report.ProxyFingerprint = runProxyLocalizationProbes(sysDNS, timeout)
 	}()
 
+	var portRes PortAuditReport
+	if !opts.SkipPorts {
+		go func() {
+			defer wg.Done()
+			portRes = RunPortAudit(PortAuditOptions{
+				Timeout:    timeout,
+				PortHost:   opts.PortHost,
+				ExtraPorts: opts.ExtraPorts,
+				DoHReach:   true,
+			})
+		}()
+	}
+
 	wg.Wait()
 
+	if !opts.SkipPorts {
+		// Check if any DoH succeeded for baseline fallback accuracy
+		dohUp := false
+		for _, rc := range report.Reachability {
+			if rc.Protocol == "DoH" && rc.Reachable {
+				dohUp = true
+				break
+			}
+		}
+		if !dohUp && opts.PortHost == "" {
+			for i := range portRes.Results {
+				if portRes.Results[i].Blocker == "TARGET_UNREACHABLE" {
+					portRes.Results[i].Blocker = "ROUTER_OR_ISP (timeout/drop)"
+				}
+			}
+			portRes.Summary = buildPortAuditSummary(portRes.Results, portRes.LocalUDPWarnings)
+		}
+		report.PortAudit = &portRes
+	}
+
 	report.Verdict = synthesizeVerdict(report)
+	if report.PortAudit != nil {
+		report.Verdict.PortAuditSummary = report.PortAudit.Summary
+	}
 	report.DurationMs = time.Since(start).Milliseconds()
 	return report
 }

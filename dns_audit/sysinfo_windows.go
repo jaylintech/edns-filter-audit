@@ -102,3 +102,128 @@ func ShouldPauseOnExit() bool {
 	ret, _, _ := proc.Call(uintptr(unsafe.Pointer(&pids[0])), uintptr(len(pids)))
 	return ret == 1
 }
+
+// GetLocalFirewallInfo reads Windows Firewall profile status and active outbound
+// Block rules directly from HKLM registry (zero child processes, non-admin read-only).
+func GetLocalFirewallInfo() LocalFirewallInfo {
+	info := LocalFirewallInfo{Available: true}
+	advapi32 := syscall.NewLazyDLL("advapi32.dll")
+	procQuery := advapi32.NewProc("RegQueryValueExW")
+	procEnum := advapi32.NewProc("RegEnumValueW")
+
+	readDWORD := func(hKey syscall.Handle, name string) (uint32, bool) {
+		namePtr, err := syscall.UTF16PtrFromString(name)
+		if err != nil {
+			return 0, false
+		}
+		var valType uint32
+		var val uint32
+		var bufLen uint32 = 4
+		ret, _, _ := procQuery.Call(
+			uintptr(hKey),
+			uintptr(unsafe.Pointer(namePtr)),
+			0,
+			uintptr(unsafe.Pointer(&valType)),
+			uintptr(unsafe.Pointer(&val)),
+			uintptr(unsafe.Pointer(&bufLen)),
+		)
+		if ret != 0 || valType != syscall.REG_DWORD {
+			return 0, false
+		}
+		return val, true
+	}
+
+	profileSpecs := []struct {
+		display string
+		subkey  string
+	}{
+		{"Domain", `SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\DomainProfile`},
+		{"Private", `SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile`},
+		{"Public", `SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile`},
+	}
+
+	for _, ps := range profileSpecs {
+		subPtr, err := syscall.UTF16PtrFromString(ps.subkey)
+		if err != nil {
+			continue
+		}
+		var hKey syscall.Handle
+		if err := syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, subPtr, 0, syscall.KEY_READ, &hKey); err != nil {
+			continue
+		}
+		enabledVal, okEn := readDWORD(hKey, "EnableFirewall")
+		outVal, okOut := readDWORD(hKey, "DefaultOutboundAction")
+		_ = syscall.RegCloseKey(hKey)
+
+		defAction := "Allow"
+		if okOut && outVal == 1 {
+			defAction = "Block"
+		}
+		info.Profiles = append(info.Profiles, FirewallProfileInfo{
+			Name:                  ps.display,
+			Enabled:               !okEn || enabledVal != 0,
+			DefaultOutboundAction: defAction,
+		})
+	}
+
+	rulesPath, err := syscall.UTF16PtrFromString(`SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules`)
+	if err == nil {
+		var hKey syscall.Handle
+		if err := syscall.RegOpenKeyEx(syscall.HKEY_LOCAL_MACHINE, rulesPath, 0, syscall.KEY_READ, &hKey); err == nil {
+			defer syscall.RegCloseKey(hKey)
+			nameBuf := make([]uint16, 512)
+			dataBuf := make([]uint16, 4096)
+			for idx := uint32(0); ; idx++ {
+				nameLen := uint32(len(nameBuf))
+				dataLen := uint32(len(dataBuf) * 2)
+				var valType uint32
+				ret, _, _ := procEnum.Call(
+					uintptr(hKey),
+					uintptr(idx),
+					uintptr(unsafe.Pointer(&nameBuf[0])),
+					uintptr(unsafe.Pointer(&nameLen)),
+					0,
+					uintptr(unsafe.Pointer(&valType)),
+					uintptr(unsafe.Pointer(&dataBuf[0])),
+					uintptr(unsafe.Pointer(&dataLen)),
+				)
+				if ret == 234 { // ERROR_MORE_DATA
+					if int(dataLen/2)+1 > len(dataBuf) {
+						dataBuf = make([]uint16, int(dataLen/2)+1)
+					}
+					if int(nameLen)+1 > len(nameBuf) {
+						nameBuf = make([]uint16, int(nameLen)+1)
+					}
+					nameLen = uint32(len(nameBuf))
+					dataLen = uint32(len(dataBuf) * 2)
+					ret, _, _ = procEnum.Call(
+						uintptr(hKey),
+						uintptr(idx),
+						uintptr(unsafe.Pointer(&nameBuf[0])),
+						uintptr(unsafe.Pointer(&nameLen)),
+						0,
+						uintptr(unsafe.Pointer(&valType)),
+						uintptr(unsafe.Pointer(&dataBuf[0])),
+						uintptr(unsafe.Pointer(&dataLen)),
+					)
+				}
+				if ret == 259 { // ERROR_NO_MORE_ITEMS
+					break
+				}
+				if ret != 0 {
+					break
+				}
+				if valType == syscall.REG_SZ || valType == syscall.REG_EXPAND_SZ {
+					ruleID := syscall.UTF16ToString(nameBuf[:nameLen])
+					rawRule := syscall.UTF16ToString(dataBuf[:dataLen/2])
+					if parsed, ok := parseWindowsFirewallRule(ruleID, rawRule); ok {
+						info.BlockRules = append(info.BlockRules, parsed)
+					}
+				}
+			}
+		} else {
+			info.Error = err.Error()
+		}
+	}
+	return info
+}
